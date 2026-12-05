@@ -1,0 +1,177 @@
+"""Unit tests for Subtitles-Open live VAD, draft buffer, translator, and FastAPI/WebSocket server."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi.testclient import TestClient
+import numpy as np
+
+from Engine.live_draft import HypothesisBuffer
+from Engine.live_server import ServerRuntimeInfo, create_app
+from Engine.live_translator import LiveTranslator
+from Engine.live_vad import StreamingSpeechSegmenter
+
+
+class _MockLiveLLM:
+    def __init__(self, reply_fn: Any) -> None:
+        self.reply_fn = reply_fn
+        self.calls: list[dict[str, Any]] = []
+
+    def ask_json(
+        self,
+        system_prompt: str,
+        user_payload: Any,
+        schema: dict[str, Any],
+        *,
+        tokens: int = 256,
+        temperature: float = 0.1,
+    ) -> dict[str, Any]:
+        self.calls.append({"system": system_prompt, "user": user_payload})
+        return self.reply_fn(user_payload)
+
+
+def test_vad_segmenter_emits_speech_segment() -> None:
+    probs = iter([0.05, 0.85, 0.90, 0.92, 0.88, 0.85, 0.82, 0.80, 0.78, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1])
+    seg = StreamingSpeechSegmenter(
+        threshold=0.35,
+        min_silence_ms=200,
+        min_speech_ms=150,
+        speech_prob_fn=lambda _chunk: next(probs, 0.0),
+    )
+    emitted = []
+    for _ in range(19):
+        emitted.extend(seg.push(np.full(512, 0.15, dtype=np.float32)))
+    assert len(emitted) == 1
+    assert emitted[0].duration_sec >= 0.2
+
+
+def test_hypothesis_buffer_ja_zh_vs_ko_word_snap() -> None:
+    buf_ja = HypothesisBuffer()
+    assert buf_ja.update("今日は本当に寒い", lang="ja") == ("", "今日は本当に寒い")
+    committed, draft = buf_ja.update("今日は本当に寒いですね", lang="ja")
+    assert committed == "今日は本当に寒"
+    assert draft == "いですね"
+
+    buf_ko = HypothesisBuffer()
+    assert buf_ko.update("오늘 날씨가 정말 좋네", lang="ko") == ("", "오늘 날씨가 정말 좋네")
+    c_ko, d_ko = buf_ko.update("오늘 날씨가 정말 좋네요 친구야", lang="ko")
+    assert c_ko == "오늘 날씨가 정말"
+    assert d_ko == "좋네요 친구야"
+
+
+def test_live_translator_ja_ko_zh_and_mislabeled_track_override() -> None:
+    llm = _MockLiveLLM(
+        lambda payload: {
+            "text": {
+                "おはようございます": "Good morning",
+                "안녕하세요": "Xin chào",
+                "你好世界": "Hello world",
+            }.get(payload["current"], "Translated")
+        }
+    )
+    tr = LiveTranslator(llm, source_lang="auto", target_lang="en")
+
+    # Japanese -> English
+    r_ja = tr.translate("おはようございます", lang="ja")
+    assert r_ja["lang"] == "ja"
+    assert r_ja["target_lang"] == "en"
+    assert r_ja["text"] == "Good morning"
+
+    # Mislabeled track claims "ja", but text is unmistakably Korean Hangul -> must override to "ko"
+    tr.configure(target_lang="vi")
+    r_ko = tr.translate("안녕하세요", lang="ja")
+    assert r_ko["lang"] == "ko"
+    assert r_ko["target_lang"] == "vi"
+    assert r_ko["text"] == "Xin chào"
+
+    # Han-only text with zh hint stays "zh"
+    tr.configure(target_lang="en")
+    r_zh = tr.translate("你好世界", lang="zh")
+    assert r_zh["lang"] == "zh"
+    assert r_zh["text"] == "Hello world"
+
+
+def test_live_translator_rejects_untranslated_cjk_residue() -> None:
+    llm = _MockLiveLLM(lambda _p: {"text": "これはまだ日本語です"})
+    tr = LiveTranslator(llm, source_lang="ja", target_lang="en")
+    res = tr.translate("これはテストです", lang="ja")
+    assert res["text"] == ""
+    assert len(llm.calls) == 2  # initial attempt + 1 residue retry before dropping
+
+
+class _MockAsr:
+    def transcribe(self, audio_f32: np.ndarray, source_lang: str) -> tuple[str, str, int]:
+        return "ありがとうございます", "ja", 42
+
+
+def test_live_server_health_rest_and_ws_protocol() -> None:
+    unloaded = {"called": False}
+
+    @asynccontextmanager
+    async def _lifespan(app: Any):
+        try:
+            yield
+        finally:
+            with app.state.gpu_thread_lock:
+                unloaded["called"] = True
+
+    llm = _MockLiveLLM(
+        lambda p: {"text": "Thank you very much" if p["current"] == "ありがとうございます" else "Xin chào"}
+    )
+    app = create_app(
+        asr_engine=_MockAsr(),
+        llm_client=llm,
+        server_info=ServerRuntimeInfo(
+            hardware_profile="gtx-low",
+            asr_name="whisper-small",
+            llm_name="qwen2.5-3b-instruct-q4_k_m.gguf",
+            llm_profile="qwen2.5-3b",
+            gpu_layers=99,
+            llama_backend="vulkan",
+        ),
+        lifespan=_lifespan,
+    )
+
+    with TestClient(app) as client:
+        h = client.get("/health")
+        assert h.status_code == 200
+        hjson = h.json()
+        assert hjson["status"] == "ok"
+        assert hjson["service"] == "subtitles-open"
+        assert hjson["hardware_profile"] == "gtx-low"
+        assert hjson["llama_backend"] == "vulkan"
+        assert hjson["asr"] == "whisper-small"
+
+        r = client.post(
+            "/api/translate-text",
+            json={"text": "ありがとうございます", "source_lang": "ja", "target_lang": "en"},
+        )
+        assert r.status_code == 200
+        assert r.json()["text"] == "Thank you very much"
+
+        with client.websocket_connect("/ws/live") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "ready"
+            assert ready["hardware_profile"] == "gtx-low"
+
+            ws.send_json({"type": "config", "source_lang": "auto", "target_lang": "vi", "drafts": True})
+            cfg_ack = ws.receive_json()
+            assert cfg_ack["type"] == "status"
+            assert cfg_ack["state"] == "configured"
+            assert cfg_ack["target_lang"] == "vi"
+
+            ws.send_json({"type": "cc", "text": "안녕하세요", "lang": "ko"})
+            sub = ws.receive_json()
+            assert sub["type"] == "subtitle"
+            assert sub["lang"] == "ko"
+            assert sub["target_lang"] == "vi"
+            assert sub["text"] == "Xin chào"
+            assert sub["asr_ms"] == 0
+
+            ws.send_json({"type": "reset"})
+            rst = ws.receive_json()
+            assert rst["state"] == "reset_ok"
+
+    assert unloaded["called"] is True

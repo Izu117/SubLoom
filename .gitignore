@@ -1,0 +1,18 @@
+# Virtual environments & Python caches
+Engine/venv/
+Engine/python/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Downloaded binaries & AI models (fetched automatically via setup.ps1)
+Engine/bin/
+Engine/llama/
+Models/
+Cache/
+Output_Subtitles/
+
+# User-local hardware override
+config.local.json
+.env
+*.log

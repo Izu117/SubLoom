@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Subtitles-Open Live</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="header">
+      <div>
+        <h1>Subtitles-Open Live</h1>
+        <p class="subtitle">JA / KO / ZH → EN / VI • 100% Local GPU</p>
+      </div>
+      <span id="serverDot" class="dot offline" title="Server status"></span>
+    </header>
+
+    <section id="healthBox" class="health-box">
+      <div id="healthLine" class="health-line">Checking local server 127.0.0.1:8766…</div>
+      <div id="vramLine" class="vram-line"></div>
+    </section>
+
+    <div class="lang-row">
+      <div class="field">
+        <label for="sourceLangSelect">Source language</label>
+        <select id="sourceLangSelect">
+          <option value="auto">Auto (JA/KO/ZH)</option>
+          <option value="ja">Japanese (JA)</option>
+          <option value="ko">Korean (KO)</option>
+          <option value="zh">Chinese (ZH)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="targetLangSelect">Translate to</label>
+        <select id="targetLangSelect">
+          <option value="en">English (EN)</option>
+          <option value="vi">Vietnamese (VI)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="field">
+      <label for="pronounsInput">Tone / style hint (optional)</label>
+      <input id="pronounsInput" type="text" placeholder="e.g. casual, polite, anime dialogue..." />
+    </div>
+
+    <div class="field">
+      <label for="vadSelect">Speech sensitivity (VAD)</label>
+      <select id="vadSelect">
+        <option value="0.35">Balanced (0.35 — less noise)</option>
+        <option value="0.22">Sensitive (0.22 — soft speech)</option>
+      </select>
+    </div>
+
+    <div class="field">
+      <label for="fontSizeRange">Subtitle size: <span id="fontSizeVal">24</span> px</label>
+      <input id="fontSizeRange" type="range" min="18" max="36" step="2" value="24" />
+    </div>
+
+    <div class="toggles">
+      <label class="toggle">
+        <input id="fastPathCc" type="checkbox" checked />
+        <span>Prefer existing CC tracks (&lt;0.3s)</span>
+      </label>
+      <label class="toggle">
+        <input id="drafts" type="checkbox" checked />
+        <span>Show live draft while speaking (&lt;0.8s)</span>
+      </label>
+      <label class="toggle">
+        <input id="showOriginal" type="checkbox" checked />
+        <span>Show original text (JA/KO/ZH)</span>
+      </label>
+      <label class="toggle">
+        <input id="showLatency" type="checkbox" checked />
+        <span>Show latency badge (ms)</span>
+      </label>
+    </div>
+
+    <div class="field inline-field">
+      <label for="portInput">Local server port</label>
+      <input id="portInput" type="number" min="1024" max="65535" value="8766" />
+    </div>
+
+    <button id="toggleBtn" class="btn primary" disabled>Start live subtitles on this tab</button>
+    <div id="statusMsg" class="status-msg"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

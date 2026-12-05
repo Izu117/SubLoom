@@ -1,0 +1,142 @@
+# Subtitles-Open — 100% Local AI Subtitles (JA / KO / ZH → EN / VI)
+
+A completely local, privacy-first subtitle engine and Chrome/Edge live overlay extension for **Japanese, Korean, and Chinese → English or Vietnamese** — tuned automatically for both **NVIDIA GTX (10xx/16xx)** and **NVIDIA RTX (20xx–50xx)** GPUs.
+
+No cloud API keys, no subscriptions, no data leaves your machine.
+
+---
+
+## Features
+
+- **3 Source Languages → 2 Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), or `auto` detection → **English (`en`)** or **Vietnamese (`vi`)**.
+- **Two Modes in One Repo:**
+  1. **Real-Time Browser Overlay (`Extension/` + `Live-Sub.bat`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), and fullscreen-safe Top-Layer Popover rendering.
+  2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
+- **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
+  - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
+  - Automatically downloads matching `ffmpeg.exe`, `llama-server.exe` (**Vulkan** for GTX, **CUDA** for RTX), ASR models, and quantized GGUF translation models.
+
+---
+
+## GPU Hardware Tiers (GTX vs RTX)
+
+| Profile | Target GPUs | VRAM | PyTorch | `llama.cpp` | Live ASR | Offline ASR | Live LLM | Offline LLM |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **`gtx-low`** | GTX 1050 Ti / 1060 / 1650 / 1660 (Super/Ti) | 4–6 GB | `cu124` | **Vulkan** (`-fa off`) | `whisper-small` (`int8`) | `whisper-medium` (`int8`) | `Qwen2.5-3B` Q4 | `Qwen2.5-3B` Q4 |
+| **`gtx-8gb`** | GTX 1070 / 1080 / 1080 Ti | 8–11 GB | `cu124` | **Vulkan** (`-fa off`) | `whisper-medium` (`int8`) | `whisper-large-v3` (`int8`) | `Qwen2.5-7B` Q4 | `Qwen2.5-7B` Q4 |
+| **`rtx-mid`** | RTX 2060 / 3060 / 3070 / 4060 / 4070 | 8–12 GB | `cu124` | **CUDA** (auto `-fa`) | `Qwen3-ASR-0.6B` | `Qwen3-ASR-1.7B` + Aligner | `HY-MT1.5-7B` Q4 | `Qwen2.5-7B` Q4 |
+| **`rtx-high`** | RTX 4080 / 4090 / 5070 Ti / 5080 / 5090 | 16+ GB | `cu128` | **CUDA** (`-fa on`) | `Qwen3-ASR-0.6B` (`bf16`) | `Qwen3-ASR-1.7B` + Aligner | `HY-MT1.5-7B` Q4 | `Qwen2.5-14B` Q4 |
+
+> **Why Vulkan for GTX?** CUDA 12.8 drops Pascal (`sm_61`, GTX 10xx), and GTX 10xx/16xx lack native `bfloat16` Tensor Cores. Running CTranslate2 `faster-whisper` (`int8`) + `llama.cpp` Vulkan keeps GTX GPUs fast, stable, and free of `NaN` or illegal-instruction errors. On RTX 20xx (`sm_75`), `resolve_runtime_flags()` automatically keeps `float16` and disables `--flash-attn`.
+
+---
+
+## Quick Start (Windows 10 / 11)
+
+### 1. One-Command Setup (Auto-Detects Your GPU & Downloads Models)
+
+Open PowerShell inside this repository and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+Optional flags:
+- Force a specific tier: `.\setup.ps1 -Profile gtx-low` (or `gtx-8gb`, `rtx-mid`, `rtx-high`)
+- Live-only install (smaller download, skips offline 14B/large ASR models): `.\setup.ps1 -LiveOnly`
+- Preview what will be downloaded without downloading anything:
+  ```powershell
+  Engine\venv\Scripts\python.exe -X utf8 -m Engine.downloader --profile auto --dry-run
+  ```
+
+Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and `Models\`.
+
+---
+
+### 2. Live Browser Subtitles (Chrome / Edge)
+
+1. Double-click **`Live-Sub.bat`** (or run `.\Live-Sub.ps1 -Port 8766`). Wait until `[live-server] Ready!` appears.
+2. Open **`chrome://extensions`** (Chrome) or **`edge://extensions`** (Edge).
+3. Turn on **Developer mode** → click **Load unpacked** → select the **`Extension`** folder inside this repository.
+4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **Subtitles-Open Live** icon, pick **Source** (`Auto / JA / KO / ZH`) and **Translate to** (`English / Vietnamese`), and click **Start live subtitles on this tab**.
+
+---
+
+### 3. Offline Video & Subtitle Translation
+
+- **Interactive file picker:** Double-click **`Translate-Sub.bat`** (supports `.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.ts`, `.webm`, `.srt`, `.vtt`, `.ass`, `.ssa`).
+- **Drag & drop:** Drag any video or subtitle file directly onto **`Translate-Sub.bat`**.
+- **CLI examples:**
+
+```powershell
+# Translate a Japanese video to English
+.\Translate-Sub.ps1 -FilePath "C:\Videos\episode01.mkv" -SourceLang ja -TargetLang en
+
+# Translate a Korean drama to Vietnamese (skip Demucs vocal separation for speed)
+.\Translate-Sub.ps1 -FilePath "C:\Videos\kdrama.mp4" -SourceLang ko -TargetLang vi -Fast
+
+# Translate an existing Chinese .srt/.ass/.vtt file to English
+.\Translate-Sub.ps1 -FilePath "C:\Videos\movie.zh.ass" -SourceLang zh -TargetLang en
+
+# Override hardware profile manually
+.\Translate-Sub.ps1 -FilePath "C:\Videos\clip.mp4" -Profile gtx-low -TargetLang vi
+```
+
+Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.en.srt` or `*.vi.srt`, and `audit_report.json`).
+
+---
+
+## Project Structure
+
+```text
+Subtitles-Open/
+├── Engine/
+│   ├── hardware.py         # GPU detection & GTX/RTX profile resolver
+│   ├── config.py           # Self-contained paths, model specs, --check
+│   ├── downloader.py       # Auto-downloader for ffmpeg, llama-server, HF models
+│   ├── audio.py            # FFmpeg extraction, Demucs vocal isolation, MKV mux
+│   ├── asr.py              # Offline ASR (faster-whisper int8 / Qwen3-ASR + Aligner)
+│   ├── asr_guards.py       # Script & repetition hallucination guards
+│   ├── srt_utils.py        # SRT/VTT/ASS/SSA parser & smart line wrapping
+│   ├── llm.py              # Local llama-server lifecycle manager
+│   ├── translate.py        # Contextual offline translator + auto-glossary + repair
+│   ├── pipeline.py         # End-to-end offline orchestrator with caching & audit
+│   ├── live_vad.py         # Streaming Silero VAD speech segmenter
+│   ├── live_draft.py       # LocalAgreement draft caption stabilizer
+│   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH -> EN/VI)
+│   └── live_server.py      # Loopback FastAPI + WebSocket server (127.0.0.1:8766)
+├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension
+├── tests/                  # Unit tests (pytest + Node.js AudioWorklet test)
+├── setup.ps1               # One-command GPU-aware installer
+├── Live-Sub.ps1 / .bat     # Live server launcher
+└── Translate-Sub*.ps1/.bat # Offline pipeline launchers
+```
+
+---
+
+## Verification & Testing
+
+```powershell
+# Run Python unit test suite
+Engine\venv\Scripts\python.exe -m pytest tests/ -v
+
+# Run AudioWorklet resampler test (requires Node.js)
+node tests/test_worklet.mjs
+
+# Verify local environment and active hardware profile
+Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check
+```
+
+---
+
+## Troubleshooting
+
+- **Port 8766 already in use:** Run `.\Live-Sub.ps1 -Port 8770` and update **Local server port** in the extension popup.
+- **GTX out-of-memory during Live mode:** Switch to `-Profile gtx-low` or let `live_server.py` auto-offload partial layers to system RAM (it automatically computes `gpu_layers` from live free VRAM).
+- **Audio stops playing in the tab when Live Subtitles starts:** Ensure you reloaded the unpacked `Extension/` folder; `offscreen.js` routes `sourceNode` back to `audioCtx.destination` so tab audio stays audible.
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).
