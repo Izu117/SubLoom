@@ -1,11 +1,28 @@
-# Subtitles-Open — 100% Local AI Subtitles (JA / KO / ZH / EN → EN / VI)
+<div align="center">
+
+<img src="Extension/icons/icon128.png" alt="Subtitles-Open Logo" width="76" height="76" />
+
+# Subtitles-Open
+
+**100% Local AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → EN / VI)**
+*Tuned automatically for both NVIDIA GTX (Vulkan) and NVIDIA RTX (CUDA) GPUs*
 
 [![CI](https://github.com/Izu117/Subtitles-Open/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Subtitles-Open/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Izu117/Subtitles-Open?color=2563eb)](https://github.com/Izu117/Subtitles-Open/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#quick-start-windows-10--11)
+[![GPU: GTX & RTX](https://img.shields.io/badge/GPU-GTX%20Vulkan%20%7C%20RTX%20CUDA-76B900?logo=nvidia&logoColor=white)](#gpu-hardware-tiers-gtx-vs-rtx)
+[![Privacy: 100% Local](https://img.shields.io/badge/Privacy-100%25%20Local-16a34a)](#features)
 
-A completely local, privacy-first subtitle engine and Chrome/Edge live overlay extension for **Japanese, Korean, Chinese, and English → English or Vietnamese** — tuned automatically for both **NVIDIA GTX (10xx/16xx)** and **NVIDIA RTX (20xx–50xx)** GPUs.
+[Features](#features) • [GPU Tiers](#gpu-hardware-tiers-gtx-vs-rtx) • [Quick Start](#quick-start-windows-10--11) • [Architecture](#architecture) • [Troubleshooting](#troubleshooting)
 
-No cloud API keys, no subscriptions, no data leaves your machine.
+<br />
+
+<img src="docs/preview-live.png" alt="Subtitles-Open Live Browser Overlay and Extension Popup Preview" width="100%" />
+
+*No cloud API keys, no subscriptions, no data leaves your machine.*
+
+</div>
 
 ---
 
@@ -93,6 +110,31 @@ Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.en.srt` or 
 
 ---
 
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Live["Live Browser Overlay (127.0.0.1:8766)"]
+        Tab["Chrome / Edge Tab Audio"] --> Worklet["AudioWorklet 16 kHz PCM"]
+        CC["YouTube / HTML5 CC Track"] --> WS["WebSocket /ws/live"]
+        Worklet --> WS
+        WS --> VAD["Silero VAD + Draft Stabilizer"]
+        VAD --> LiveASR["Live ASR (Whisper int8 / Qwen3-0.6B)"]
+        LiveASR --> LiveLLM["Local llama-server (Vulkan / CUDA)"]
+        WS -->|Fast-path CC| LiveLLM
+        LiveLLM --> Overlay["Top-Layer Popover Overlay"]
+    end
+
+    subgraph Offline["Offline Pipeline (Process-Isolated Stages)"]
+        Media["Video or .srt/.vtt/.ass"] --> Audio["FFmpeg + Demucs Vocals"]
+        Audio --> OffASR["VAD + ASR + ForcedAligner"]
+        OffASR --> OffLLM["Contextual Batch LLM + Auto-Glossary"]
+        OffLLM --> SRT["1-to-1 Aligned .srt + audit_report.json"]
+    end
+```
+
+---
+
 ## Project Structure
 
 ```text
@@ -110,9 +152,10 @@ Subtitles-Open/
 │   ├── pipeline.py         # End-to-end offline orchestrator with caching & audit
 │   ├── live_vad.py         # Streaming Silero VAD speech segmenter
 │   ├── live_draft.py       # LocalAgreement draft caption stabilizer
-│   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH -> EN/VI)
+│   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH/EN -> EN/VI)
 │   └── live_server.py      # Loopback FastAPI + WebSocket server (127.0.0.1:8766)
 ├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension (+ icons/)
+├── docs/                   # Preview screenshots for README
 ├── tests/                  # Unit tests (pytest + Node.js AudioWorklet test)
 ├── requirements.txt        # Core Python dependencies (used by setup.ps1)
 ├── requirements-rtx.txt    # Additional Qwen3-ASR dependencies for RTX profiles
