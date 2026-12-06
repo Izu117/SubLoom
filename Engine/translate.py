@@ -255,7 +255,7 @@ def _needs_repair(
         and _EN_STOPWORDS_RE.search(check_text)
     ):
         return "english_leak"
-    if len(stripped) > max(90, len(src) * 6):
+    if len(stripped) > max(120, len(src) * 8):
         return "abnormally_long"
 
     if len(norm_out) >= 12:

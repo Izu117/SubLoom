@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true, Position = 0)]
     [string]$FilePath,
-    [ValidateSet("auto", "ja", "ko", "zh")]
+    [ValidateSet("auto", "ja", "ko", "zh", "en")]
     [string]$SourceLang = "auto",
     [ValidateSet("en", "vi")]
     [string]$TargetLang = "en",

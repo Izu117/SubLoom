@@ -196,13 +196,19 @@ def register_cuda_dlls() -> None:
         os.environ["PATH"] = os.pathsep.join(added + path_parts)
 
 
-def run_checks(profile_override: str | None = None) -> int:
+def run_checks(
+    profile_override: str | None = None,
+    *,
+    live_only: bool = False,
+    skip_models: bool = False,
+) -> int:
     """Verify GPU profile, ffmpeg, llama-server, Python deps, and matched ASR/LLM models."""
     configure_env()
     register_cuda_dlls()
     gpu = detect_gpu_info()
     profile = get_active_profile(profile_override)
     flags = resolve_runtime_flags(profile, gpu)
+    expected_llama_backend = str(flags.get("llama_backend", profile.llama_backend))
     failures: list[str] = []
 
     print(f"Python: {sys.version.split()[0]} ({sys.executable})")
@@ -210,13 +216,16 @@ def run_checks(profile_override: str | None = None) -> int:
     print(f"Active profile: {profile.id} ({profile.label})")
     print(
         f"Runtime flags: device={flags['device']}, dtype={flags['torch_dtype']}, "
-        f"whisper={flags['whisper_compute_type']}, flash_attn={flags['flash_attn']}, llama={profile.llama_backend}"
+        f"whisper={flags['whisper_compute_type']}, flash_attn={flags['flash_attn']}, llama={expected_llama_backend}"
     )
 
+    asr_to_check = [profile.live_asr] if live_only else sorted({profile.live_asr, profile.offline_asr})
+    llm_to_check = [profile.live_llm_id] if live_only else sorted({profile.live_llm_id, profile.offline_llm_id})
+
     required_pkgs = ["torch", "silero_vad", "soundfile", "scipy", "numpy", "fastapi", "uvicorn", "websockets"]
-    if profile.live_asr.startswith("whisper") or profile.offline_asr.startswith("whisper"):
+    if any(a.startswith("whisper") for a in asr_to_check):
         required_pkgs.append("faster_whisper")
-    if profile.live_asr.startswith("qwen3") or profile.offline_asr.startswith("qwen3"):
+    if any(a.startswith("qwen3") for a in asr_to_check):
         required_pkgs.extend(["transformers", "qwen_asr"])
 
     for pkg in required_pkgs:
@@ -243,26 +252,33 @@ def run_checks(profile_override: str | None = None) -> int:
             failures.append(f"llama-server --version failed (exit {proc.returncode})")
         else:
             ver_line = (proc.stdout or proc.stderr).strip().splitlines()[-1]
-            print(f"llama-server OK: {ver_line}")
+            installed_backend = load_local_config().get("llama_backend")
+            if installed_backend and installed_backend != expected_llama_backend:
+                failures.append(
+                    f"llama-server backend mismatch: installed={installed_backend}, expected={expected_llama_backend}. Re-run setup.ps1."
+                )
+            else:
+                print(f"llama-server OK: {ver_line}")
 
-    for asr_id in sorted({profile.live_asr, profile.offline_asr}):
-        if has_asr_model(asr_id):
-            print(f"ASR OK: {asr_id} ({ASR_MODEL_SPECS[asr_id]['dir']})")
-        else:
-            failures.append(f"ASR model missing for profile '{profile.id}': {asr_id}")
+    if not skip_models:
+        for asr_id in asr_to_check:
+            if has_asr_model(asr_id):
+                print(f"ASR OK: {asr_id} ({ASR_MODEL_SPECS[asr_id]['dir']})")
+            else:
+                failures.append(f"ASR model missing for profile '{profile.id}': {asr_id}")
 
-    if profile.use_aligner:
-        if has_asr_model("qwen3-aligner"):
-            print(f"Aligner OK: qwen3-aligner ({ASR_MODEL_SPECS['qwen3-aligner']['dir']})")
-        else:
-            print("Aligner OPTIONAL missing: qwen3-aligner")
+        if not live_only and profile.use_aligner:
+            if has_asr_model("qwen3-aligner"):
+                print(f"Aligner OK: qwen3-aligner ({ASR_MODEL_SPECS['qwen3-aligner']['dir']})")
+            else:
+                print("Aligner OPTIONAL missing: qwen3-aligner")
 
-    for llm_id in sorted({profile.live_llm_id, profile.offline_llm_id}):
-        if has_llm_model(llm_id):
-            p = resolve_llm_path(llm_id)
-            print(f"LLM OK: {llm_id} ({p.name}, {p.stat().st_size / 1e9:.2f} GB)")
-        else:
-            failures.append(f"LLM GGUF missing for profile '{profile.id}': {llm_id}")
+        for llm_id in llm_to_check:
+            if has_llm_model(llm_id):
+                p = resolve_llm_path(llm_id)
+                print(f"LLM OK: {llm_id} ({p.name}, {p.stat().st_size / 1e9:.2f} GB)")
+            else:
+                failures.append(f"LLM GGUF missing for profile '{profile.id}': {llm_id}")
 
     if failures:
         print("\nFAILED CHECKS:")
@@ -278,6 +294,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect Subtitles-Open environment and hardware profile.")
     parser.add_argument("--check", action="store_true", help="Run full verification for active profile.")
     parser.add_argument("--profile", default="auto", help="Override profile (auto|gtx-low|gtx-8gb|rtx-mid|rtx-high)")
+    parser.add_argument("--live-only", action="store_true", help="Verify only live ASR/LLM assets.")
+    parser.add_argument("--skip-models", action="store_true", help="Skip model file verification.")
     parser.add_argument("--print-profile-json", action="store_true", help="Print resolved GPU + profile JSON.")
     args = parser.parse_args()
 
@@ -288,7 +306,11 @@ def main() -> int:
         print(json.dumps({"gpu": gpu.__dict__, "profile": prof.to_dict(), "runtime_flags": flags}, indent=2))
         return 0
     if args.check:
-        return run_checks(args.profile if args.profile != "auto" else None)
+        return run_checks(
+            args.profile if args.profile != "auto" else None,
+            live_only=args.live_only,
+            skip_models=args.skip_models,
+        )
     parser.print_help()
     return 0
 

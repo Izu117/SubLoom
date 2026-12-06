@@ -12,7 +12,7 @@ $VenvDir = Join-Path $Root "Engine\venv"
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Subtitles-Open Setup (JA / KO / ZH -> EN / VI)" -ForegroundColor Cyan
+Write-Host "  Subtitles-Open Setup (JA / KO / ZH / EN -> EN / VI)" -ForegroundColor Cyan
 Write-Host "  100% Local Offline & Live Subtitles for GTX & RTX GPUs" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
@@ -42,18 +42,19 @@ if ($nvidiaSmi) {
 }
 
 $isGtx = ($GpuSm -gt 0 -and $GpuSm -lt 75) -or ($GpuName -match "(?i)\bGTX\b")
+$isRtx = ($GpuName -match "(?i)\bRTX\b") -or ($GpuSm -ge 80)
 if ($GpuVramMb -eq 0) {
     $AutoProfile = "gtx-low"
-} elseif ($isGtx) {
-    if ($GpuVramMb -ge 7800) { $AutoProfile = "gtx-8gb" } else { $AutoProfile = "gtx-low" }
-} else {
-    if ($GpuVramMb -ge 15000) {
+} elseif ($isRtx -and (-not $isGtx)) {
+    if ($GpuVramMb -ge 14848) {
         $AutoProfile = "rtx-high"
-    } elseif ($GpuVramMb -ge 7500) {
+    } elseif ($GpuVramMb -ge 7680) {
         $AutoProfile = "rtx-mid"
     } else {
         $AutoProfile = "gtx-low"
     }
+} else {
+    if ($GpuVramMb -ge 7680) { $AutoProfile = "gtx-8gb" } else { $AutoProfile = "gtx-low" }
 }
 
 Write-Host "Detected GPU : $GpuName ($GpuVramMb MiB, sm_$GpuSm)" -ForegroundColor Yellow
@@ -113,8 +114,12 @@ if (-not (Test-Path $VenvPy)) {
     if ($LASTEXITCODE -ne 0) { throw "Failed to create virtual environment." }
 }
 
-# 4. Install matched PyTorch wheel (cu124 keeps GTX 10xx/16xx sm_61/sm_75; cu128 supports RTX 50xx sm_120)
-$TorchIndex = if ($ChosenProfile -eq "rtx-high") {
+# 4. Install matched PyTorch wheel (CPU fallback; cu124 keeps GTX 10xx sm_61; cu128 required for RTX 50xx sm_120)
+$TorchIndex = if ($GpuVramMb -eq 0) {
+    "https://download.pytorch.org/whl/cpu"
+} elseif ($GpuSm -gt 0 -and $GpuSm -lt 75) {
+    "https://download.pytorch.org/whl/cu124"
+} elseif ($GpuSm -ge 120 -or $ChosenProfile -eq "rtx-high") {
     "https://download.pytorch.org/whl/cu128"
 } else {
     "https://download.pytorch.org/whl/cu124"
@@ -123,36 +128,28 @@ Write-Host "[setup] Installing PyTorch ($TorchIndex)..." -ForegroundColor Cyan
 & $uvExe pip install --python $VenvPy torch torchaudio --index-url $TorchIndex
 if ($LASTEXITCODE -ne 0) { throw "PyTorch installation failed." }
 
-# 5. Install core runtime dependencies
-$CorePkgs = @(
-    "faster-whisper>=1.1.0",
-    "silero-vad>=5.1.2",
-    "demucs>=4.0.1",
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
-    "websockets>=13.0",
-    "huggingface-hub>=0.26.0",
-    "numpy>=1.26.0",
-    "soundfile>=0.12.1",
-    "scipy>=1.13.0",
-    "pytest>=8.0.0",
-    "httpx>=0.27.0"
-)
+# 5. Install core runtime dependencies from requirements.txt
+$CoreReq = Join-Path $Root "requirements.txt"
+$RtxReq = Join-Path $Root "requirements-rtx.txt"
 Write-Host "[setup] Installing core Python dependencies..." -ForegroundColor Cyan
-& $uvExe pip install --python $VenvPy @CorePkgs
+& $uvExe pip install --python $VenvPy -r $CoreReq
 if ($LASTEXITCODE -ne 0) { throw "Core dependency installation failed." }
 
 # Install Qwen3-ASR stack for RTX profiles
 if ($ChosenProfile -eq "rtx-mid" -or $ChosenProfile -eq "rtx-high") {
     Write-Host "[setup] Installing Qwen3-ASR dependencies for RTX profile..." -ForegroundColor Cyan
-    & $uvExe pip install --python $VenvPy "qwen-asr>=0.0.6" "transformers>=4.49.0" "accelerate>=1.0.0" "safetensors>=0.4.5"
+    & $uvExe pip install --python $VenvPy -r $RtxReq
     if ($LASTEXITCODE -ne 0) { throw "Qwen3-ASR dependency installation failed." }
 }
 
-# 6. Download matched ffmpeg, llama-server (Vulkan for GTX / CUDA for RTX), and models
+# 6. Download matched ffmpeg, llama-server (Vulkan for GTX / CUDA for RTX / CPU fallback), and models
 $DlArgs = @("-X", "utf8", "-m", "Engine.downloader", "--profile", $ChosenProfile)
 if ($LiveOnly) { $DlArgs += "--live-only" }
 if ($SkipModelDownload) { $DlArgs += "--skip-models" }
+
+$CheckArgs = @("-X", "utf8", "-m", "Engine.config", "--check", "--profile", $ChosenProfile)
+if ($LiveOnly) { $CheckArgs += "--live-only" }
+if ($SkipModelDownload) { $CheckArgs += "--skip-models" }
 
 Write-Host "[setup] Downloading binaries and models for profile '$ChosenProfile'..." -ForegroundColor Cyan
 Push-Location $Root
@@ -162,7 +159,7 @@ try {
 
     Write-Host ""
     Write-Host "[setup] Running environment self-check..." -ForegroundColor Cyan
-    & $VenvPy -X utf8 -m Engine.config --check --profile $ChosenProfile
+    & $VenvPy @CheckArgs
     $CheckCode = $LASTEXITCODE
 } finally {
     Pop-Location

@@ -44,7 +44,8 @@
     showLatency: true,
     drafts: true,
     fastPathCc: true,
-    fontSize: 24
+    fontSize: 24,
+    bottomOffset: 48
   };
 
   function deepFullscreenElement(doc) {
@@ -244,6 +245,10 @@
   function applyStyleSettings() {
     if (!outEl || !srcEl || !badgeEl || !draftEl) {
       return;
+    }
+    if (hostEl) {
+      const bottomPx = Math.max(8, Math.min(240, Number(currentSettings.bottomOffset ?? 48)));
+      hostEl.style.bottom = `${bottomPx}px`;
     }
     const px = Number(currentSettings.fontSize || 24);
     outEl.style.fontSize = `${px}px`;
@@ -546,7 +551,8 @@
           updateCcGate();
           return;
         }
-        if (ytCcActive && video && !video.paused && Date.now() - ytLastMutationAt > 12000) {
+        const hasLiveSegments = activePlayer.querySelectorAll(".ytp-caption-window-container .ytp-caption-segment").length > 0;
+        if (ytCcActive && video && !video.paused && !hasLiveSegments && Date.now() - ytLastMutationAt > 30000) {
           ytCcActive = false;
           setYouTubeHideStyle(false);
           updateCcGate();

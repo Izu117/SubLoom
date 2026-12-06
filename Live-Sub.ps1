@@ -4,7 +4,8 @@ param(
     [string]$Profile = "auto",
     [int]$Port = 8766,
     [string]$Asr = "",
-    [string]$Llm = ""
+    [string]$Llm = "",
+    [int]$GpuLayers = -1
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +20,7 @@ if (-not (Test-Path $VenvPy)) {
 $ArgsList = @("-X", "utf8", "-m", "Engine.live_server", "--port", "$Port", "--profile", $Profile)
 if ($Asr) { $ArgsList += @("--asr", $Asr) }
 if ($Llm) { $ArgsList += @("--llm", $Llm) }
+if ($GpuLayers -ge 0) { $ArgsList += @("--gpu-layers", "$GpuLayers") }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "  Subtitles-Open Live Server (127.0.0.1:$Port)" -ForegroundColor Cyan

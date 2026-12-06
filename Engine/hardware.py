@@ -182,8 +182,22 @@ def recommend_profile(gpu: GpuInfo | None = None) -> HardwareProfile:
     return HARDWARE_PROFILES["gtx-low"]
 
 
+def recommend_torch_cuda_tag(profile: HardwareProfile, gpu: GpuInfo | None = None) -> str:
+    """Choose the safe PyTorch wheel index tag ('cpu' | 'cu124' | 'cu128') for the GPU."""
+    info = gpu or detect_gpu_info()
+    if not info.available:
+        return "cpu"
+    # Pascal (GTX 10xx, sm_61) was dropped by cu128 -> must stay on cu124.
+    if 0 < info.sm < 75:
+        return "cu124"
+    # Blackwell (RTX 50xx, sm_120) requires cu128 even on 8-12 GB cards (rtx-mid).
+    if info.sm >= 120 or profile.id == "rtx-high":
+        return "cu128"
+    return "cu124"
+
+
 def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) -> dict[str, Any]:
-    """Compute runtime-safe torch dtype, faster-whisper compute_type, and flash-attn flag."""
+    """Compute runtime-safe torch dtype, faster-whisper compute_type, flash-attn, and llama backend."""
     info = gpu or detect_gpu_info()
     if not info.available:
         return {
@@ -191,6 +205,8 @@ def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) 
             "torch_dtype": "float32",
             "whisper_compute_type": "int8",
             "flash_attn": False,
+            "llama_backend": "cpu",
+            "torch_cuda_tag": "cpu",
         }
 
     # GTX 10xx (sm_61) & GTX 16xx (sm_75 without Tensor Core) must NEVER run bf16 or flash-attn.
@@ -200,6 +216,8 @@ def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) 
             "torch_dtype": "float32",
             "whisper_compute_type": "int8",
             "flash_attn": False,
+            "llama_backend": profile.llama_backend,
+            "torch_cuda_tag": recommend_torch_cuda_tag(profile, info),
         }
 
     # RTX 20xx (sm_75): supports fp16 Tensor Cores, but NOT native bf16 or modern flash-attn
@@ -209,6 +227,8 @@ def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) 
             "torch_dtype": "float16",
             "whisper_compute_type": "float16",
             "flash_attn": False,
+            "llama_backend": profile.llama_backend,
+            "torch_cuda_tag": recommend_torch_cuda_tag(profile, info),
         }
 
     # RTX 30xx / 40xx / 50xx (sm >= 80): full bf16 + flash-attn
@@ -217,6 +237,8 @@ def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) 
         "torch_dtype": "bfloat16" if profile.asr_dtype == "bfloat16" else "float16",
         "whisper_compute_type": "int8_float16" if profile.id == "rtx-mid" else "float16",
         "flash_attn": bool(profile.flash_attn and info.supports_flash_attn),
+        "llama_backend": profile.llama_backend,
+        "torch_cuda_tag": recommend_torch_cuda_tag(profile, info),
     }
 
 

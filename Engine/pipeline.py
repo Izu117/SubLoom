@@ -23,8 +23,17 @@ SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa"}
 
 
 def _sanitize_name(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._-")
-    return cleaned or "run"
+    raw = (name or "").strip()
+    if not raw:
+        return "run"
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    has_non_ascii = any(ord(ch) > 127 for ch in raw)
+    if not cleaned:
+        return f"run_{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:8]}"
+    if has_non_ascii:
+        suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}_{suffix}"
+    return cleaned
 
 
 def _file_sig(path: Path | None) -> dict[str, Any] | None:
@@ -296,6 +305,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
             f"1-to-1 subtitle alignment mismatch between {out_src.name} ({len(src_cues)}) and {out_tgt.name} ({len(tgt_cues)})."
         )
 
+    if len(tgt_cues) == 0:
+        print(f"\n[WARN] No speech cues detected for [{run_name}] — output subtitle file is empty.")
     print(f"\nDONE [{run_name}] in {timings['total_sec']}s | cues={len(tgt_cues)} (aligned={alignment_ok})")
     print(f"  SRC: {out_src}\n  OUT: {out_tgt}\n  Audit: {report_path}")
     return 0

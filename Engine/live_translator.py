@@ -43,14 +43,15 @@ def _build_live_prompt(src_lang: str, tgt_lang: str) -> str:
             f"You are a fast, accurate live subtitle translator from {src_name} into natural, concise English.\n"
             "Rules:\n"
             "1. Keep subtitles short and idiomatic, maintaining continuity with previous_context.\n"
-            "2. Output 100% English with ZERO leftover Japanese, Korean, or Chinese characters.\n"
-            '3. Return ONLY valid JSON {"text": "..."} with no commentary.'
+            "2. Follow style_note and glossary_terms whenever provided.\n"
+            "3. Output 100% English with ZERO leftover Japanese, Korean, or Chinese characters.\n"
+            '4. Return ONLY valid JSON {"text": "..."} with no commentary.'
         )
-    src_name = _SRC_NAME_VI.get(src_lang, "tiếng Nhật/Hàn/Trung")
+    src_name = _SRC_NAME_VI.get(src_lang, "tiếng Nhật/Hàn/Trung/Anh")
     return (
         f"Bạn là biên dịch viên phụ đề trực tiếp từ {src_name} sang tiếng Việt tự nhiên, ngắn gọn.\n"
         "Nguyên tắc:\n"
-        "1. Dịch đúng ngữ cảnh previous_context, giữ nhất quán xưng hô theo pronoun_rule.\n"
+        "1. Dịch đúng ngữ cảnh previous_context, tuân thủ pronoun_rule và glossary_terms nếu có.\n"
         "2. Tuyệt đối không để sót chữ Nhật, Hàn hay Trung.\n"
         '3. Chỉ trả về JSON hợp lệ {"text": "..."}, không thêm giải thích.'
     )

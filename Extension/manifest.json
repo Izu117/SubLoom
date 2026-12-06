@@ -1,9 +1,14 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "116",
-  "name": "Subtitles-Open Live (JA/KO/ZH -> EN/VI)",
-  "version": "1.0.0",
-  "description": "100% local real-time Japanese, Korean & Chinese to English/Vietnamese live subtitle overlay for Chrome and Edge (GTX & RTX).",
+  "name": "Subtitles-Open Live (JA/KO/ZH/EN -> EN/VI)",
+  "version": "1.1.0",
+  "description": "100% local real-time Japanese, Korean, Chinese & English to English/Vietnamese live subtitle overlay for Chrome and Edge (GTX & RTX).",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "permissions": [
     "tabCapture",
     "offscreen",
@@ -19,7 +24,12 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Subtitles-Open Live"
+    "default_title": "Subtitles-Open Live",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "content_scripts": [
     {

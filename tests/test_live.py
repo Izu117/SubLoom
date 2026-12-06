@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
 import numpy as np
+import pytest
 
 from Engine.live_draft import HypothesisBuffer
-from Engine.live_server import ServerRuntimeInfo, create_app
+from Engine.live_server import ServerRuntimeInfo, compute_safe_gpu_layers, create_app
 from Engine.live_translator import LiveTranslator
 from Engine.live_vad import StreamingSpeechSegmenter
 
@@ -92,6 +94,33 @@ def test_live_translator_ja_ko_zh_and_mislabeled_track_override() -> None:
     assert r_zh["lang"] == "zh"
     assert r_zh["text"] == "Hello world"
 
+    # English -> English passthrough takes 0 ms and skips LLM call
+    calls_before = len(llm.calls)
+    r_en_en = tr.translate("Hello there!", lang="en", source_lang_override="en", target_lang_override="en")
+    assert r_en_en["text"] == "Hello there!"
+    assert r_en_en["llm_ms"] == 0
+    assert len(llm.calls) == calls_before
+
+    # English -> Vietnamese invokes LLM with style/pronouns hint
+    r_en_vi = tr.translate("Good evening", lang="en", source_lang_override="en", target_lang_override="vi", pronouns_override="lịch sự")
+    assert r_en_vi["lang"] == "en"
+    assert r_en_vi["target_lang"] == "vi"
+    assert r_en_vi["text"] == "Translated"
+    assert llm.calls[-1]["user"]["pronoun_rule"] == "lịch sự"
+
+
+def test_compute_safe_gpu_layers_cpu_partial_and_full(tmp_path: Path) -> None:
+    fake_model = tmp_path / "Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+    # Simulate a 4.0 GiB GGUF file without allocating 4 GB on disk via sparse seek/truncate
+    with fake_model.open("wb") as fh:
+        fh.seek(4 * 1024**3 - 1)
+        fh.write(b"\0")
+
+    assert compute_safe_gpu_layers(fake_model, 0.0, gpu_available=False) == 0
+    assert compute_safe_gpu_layers(fake_model, 8.0, gpu_available=True) == 99
+    partial = compute_safe_gpu_layers(fake_model, 3.0, gpu_available=True)
+    assert 6 <= partial < 32
+
 
 def test_live_translator_rejects_untranslated_cjk_residue() -> None:
     llm = _MockLiveLLM(lambda _p: {"text": "これはまだ日本語です"})
@@ -150,6 +179,24 @@ def test_live_server_health_rest_and_ws_protocol() -> None:
         )
         assert r.status_code == 200
         assert r.json()["text"] == "Thank you very much"
+
+        # Disallowed origin is rejected with 403; oversized text rejected with 400
+        r_bad_origin = client.post(
+            "/api/translate-text",
+            headers={"Origin": "https://untrusted.example"},
+            json={"text": "ありがとうございます", "source_lang": "ja", "target_lang": "en"},
+        )
+        assert r_bad_origin.status_code == 403
+
+        r_long = client.post(
+            "/api/translate-text",
+            json={"text": "あ" * 2005, "source_lang": "ja", "target_lang": "en"},
+        )
+        assert r_long.status_code == 400
+
+        with pytest.raises(Exception):
+            with client.websocket_connect("/ws/live", headers={"Origin": "https://untrusted.example"}):
+                pass
 
         with client.websocket_connect("/ws/live") as ws:
             ready = ws.receive_json()

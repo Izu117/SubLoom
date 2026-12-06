@@ -91,7 +91,14 @@ def get_free_vram_gib() -> float:
     return float(free_mb) / 1024.0 if free_mb is not None else 0.0
 
 
-def compute_safe_gpu_layers(model_path: Path, free_vram_gib: float) -> int:
+def compute_safe_gpu_layers(
+    model_path: Path,
+    free_vram_gib: float,
+    *,
+    gpu_available: bool = True,
+) -> int:
+    if not gpu_available:
+        return 0
     model_gib = model_path.stat().st_size / (1024**3)
     if free_vram_gib <= 0.0:
         return 99
@@ -212,10 +219,13 @@ class LiveAsrEngine:
             task="transcribe",
             beam_size=1,
             condition_on_previous_text=False,
+            no_speech_threshold=0.6,
             vad_filter=False,
         )
-        text = "".join(seg.text for seg in segments_iter).strip()
+        text = clean_qwen_artifacts("".join(seg.text for seg in segments_iter).strip())
         lang = _normalize_detected_lang(getattr(info, "language", None), source_lang)
+        if text and (is_repetitive(text) or (lang in _QWEN_HINT_MAP and script_mismatch(text, lang))):
+            text = ""
         return text, lang, int(round((time.perf_counter() - t0) * 1000))
 
 
@@ -316,6 +326,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Unsupported source_lang: {req.source_lang}")
         if req.target_lang not in VALID_TARGET_LANGS:
             raise HTTPException(status_code=400, detail=f"Unsupported target_lang: {req.target_lang}")
+        if len(req.text) > 2000:
+            raise HTTPException(status_code=400, detail="Input text exceeds 2000 character limit for live endpoint")
         translator = LiveTranslator(
             client, source_lang=req.source_lang, target_lang=req.target_lang, pronouns=req.pronouns
         )
@@ -643,6 +655,7 @@ def build_runtime_app(
     asr_override: str | None = None,
     llm_override: str | None = None,
     ctx_size: int | None = None,
+    gpu_layers_override: int | None = None,
 ) -> FastAPI:
     gpu = detect_gpu_info()
     profile = get_active_profile(profile_name)
@@ -650,6 +663,7 @@ def build_runtime_app(
     asr_backend = asr_override or profile.live_asr
     llm_id = llm_override or profile.live_llm_id
     eff_ctx = ctx_size or profile.live_ctx_size
+    eff_llama_backend = str(flags.get("llama_backend", profile.llama_backend))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -668,11 +682,14 @@ def build_runtime_app(
             await asyncio.to_thread(engine.warmup)
 
             model_path = resolve_llm_path(llm_id).resolve(strict=True)
-            free_gib = get_free_vram_gib()
-            gpu_layers = compute_safe_gpu_layers(model_path, free_gib)
+            free_gib = get_free_vram_gib() if gpu.available else 0.0
+            if gpu_layers_override is not None and gpu_layers_override >= 0:
+                gpu_layers = int(gpu_layers_override)
+            else:
+                gpu_layers = compute_safe_gpu_layers(model_path, free_gib, gpu_available=gpu.available)
             print(
                 f"[live-server] Free VRAM: {free_gib:.2f} GiB -> llama-server "
-                f"({model_path.name}, layers={gpu_layers}, flash_attn={flags['flash_attn']}, ctx={eff_ctx})",
+                f"({model_path.name}, backend={eff_llama_backend}, layers={gpu_layers}, flash_attn={flags['flash_attn']}, ctx={eff_ctx})",
                 flush=True,
             )
 
@@ -692,7 +709,7 @@ def build_runtime_app(
                     llm_name=model_path.name,
                     llm_profile=llm_id,
                     gpu_layers=gpu_layers,
-                    llama_backend=profile.llama_backend,
+                    llama_backend=eff_llama_backend,
                 )
                 vram = query_vram_mb()
                 print(
@@ -718,8 +735,8 @@ def build_runtime_app(
             asr_name=asr_backend,
             llm_name="loading",
             llm_profile=llm_id,
-            gpu_layers=99,
-            llama_backend=profile.llama_backend,
+            gpu_layers=0 if not gpu.available else (gpu_layers_override if gpu_layers_override is not None else 99),
+            llama_backend=eff_llama_backend,
         ),
         lifespan=lifespan,
     )
@@ -733,6 +750,7 @@ def main() -> int:
     parser.add_argument("--asr", choices=ASR_BACKENDS, default=None)
     parser.add_argument("--llm", default=None)
     parser.add_argument("--ctx-size", type=int, default=None)
+    parser.add_argument("--gpu-layers", type=int, default=None, help="Manual GPU layer offload override (0=CPU, 99=full GPU)")
     args = parser.parse_args()
 
     if args.host not in ("127.0.0.1", "localhost"):
@@ -745,6 +763,7 @@ def main() -> int:
         asr_override=args.asr,
         llm_override=args.llm,
         ctx_size=args.ctx_size,
+        gpu_layers_override=args.gpu_layers,
     )
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
     if hasattr(signal, "SIGBREAK"):

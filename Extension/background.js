@@ -12,7 +12,8 @@ const DEFAULT_SETTINGS = {
   drafts: true,
   fastPathCc: true,
   serverPort: DEFAULT_PORT,
-  fontSize: 24
+  fontSize: 24,
+  bottomOffset: 48
 };
 
 function normalizePort(port) {

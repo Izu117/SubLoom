@@ -13,7 +13,7 @@ import numpy as np
 from scipy.signal import resample_poly
 import soundfile as sf
 
-from Engine.config import FFMPEG, configure_env
+from Engine.config import FFMPEG, configure_env, register_cuda_dlls
 
 
 def extract_audio(
@@ -75,6 +75,7 @@ def separate_vocals(
 ) -> None:
     """Isolate the vocals stem via streaming chunked Demucs htdemucs (safe for 2h+ audio on 32GB RAM)."""
     configure_env()
+    register_cuda_dlls()
     import torch
     from demucs.apply import apply_model
     from demucs.pretrained import get_model

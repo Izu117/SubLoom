@@ -10,7 +10,8 @@ const DEFAULT_SETTINGS = {
   drafts: true,
   fastPathCc: true,
   serverPort: DEFAULT_PORT,
-  fontSize: 24
+  fontSize: 24,
+  bottomOffset: 48
 };
 
 const el = {
@@ -23,6 +24,8 @@ const el = {
   vadSelect: document.getElementById("vadSelect"),
   fontSizeRange: document.getElementById("fontSizeRange"),
   fontSizeVal: document.getElementById("fontSizeVal"),
+  bottomOffsetRange: document.getElementById("bottomOffsetRange"),
+  bottomOffsetVal: document.getElementById("bottomOffsetVal"),
   fastPathCc: document.getElementById("fastPathCc"),
   drafts: document.getElementById("drafts"),
   showOriginal: document.getElementById("showOriginal"),
@@ -55,6 +58,7 @@ function readFormSettings() {
     pronouns: el.pronounsInput.value.trim(),
     vad_threshold: Number(el.vadSelect.value),
     fontSize: Number(el.fontSizeRange.value),
+    bottomOffset: Number(el.bottomOffsetRange.value),
     fastPathCc: el.fastPathCc.checked,
     drafts: el.drafts.checked,
     showOriginal: el.showOriginal.checked,
@@ -70,6 +74,8 @@ function applyFormSettings(s) {
   el.vadSelect.value = String(s.vad_threshold ?? 0.35);
   el.fontSizeRange.value = String(s.fontSize ?? 24);
   el.fontSizeVal.textContent = String(s.fontSize ?? 24);
+  el.bottomOffsetRange.value = String(s.bottomOffset ?? 48);
+  el.bottomOffsetVal.textContent = String(s.bottomOffset ?? 48);
   el.fastPathCc.checked = s.fastPathCc !== false;
   el.drafts.checked = s.drafts !== false;
   el.showOriginal.checked = s.showOriginal !== false;
@@ -193,6 +199,7 @@ async function refreshBackgroundState() {
 async function saveAndPushConfig() {
   const settings = readFormSettings();
   el.fontSizeVal.textContent = String(settings.fontSize);
+  el.bottomOffsetVal.textContent = String(settings.bottomOffset);
   await chrome.storage.local.set({ subtitlesOpenSettings: settings });
   await chrome.runtime.sendMessage({ type: "UPDATE_CONFIG", settings }).catch(() => {});
 }
@@ -207,6 +214,7 @@ async function init() {
     el.pronounsInput,
     el.vadSelect,
     el.fontSizeRange,
+    el.bottomOffsetRange,
     el.fastPathCc,
     el.drafts,
     el.showOriginal,
@@ -224,6 +232,9 @@ async function init() {
   }
   el.fontSizeRange.addEventListener("input", () => {
     el.fontSizeVal.textContent = el.fontSizeRange.value;
+  });
+  el.bottomOffsetRange.addEventListener("input", () => {
+    el.bottomOffsetVal.textContent = el.bottomOffsetRange.value;
   });
 
   el.toggleBtn.addEventListener("click", async () => {

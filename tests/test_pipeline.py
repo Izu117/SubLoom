@@ -8,7 +8,24 @@ from typing import Any
 
 import pytest
 
-from Engine.srt_utils import Cue, read_ass, read_srt, read_vtt, write_srt
+from Engine.asr_guards import (
+    clean_qwen_artifacts,
+    compute_qwen_token_budget,
+    detect_script_language,
+    is_repetitive,
+    script_mismatch,
+)
+from Engine.pipeline import _sanitize_name
+from Engine.srt_utils import (
+    Cue,
+    clean_source_text,
+    read_ass,
+    read_srt,
+    read_vtt,
+    split_long_cue_aligned,
+    wrap_vietnamese_cue,
+    write_srt,
+)
 from Engine.translate import _apply_glossary_leakthrough, load_translation_rules, translate_segments
 
 
@@ -215,3 +232,53 @@ def test_pipeline_alignment_mismatch_raises_before_mux(monkeypatch: pytest.Monke
     with pytest.raises(RuntimeError, match="1-to-1 subtitle alignment mismatch"):
         pipe.run_pipeline(ns)
     assert mux_called is False
+
+
+def test_sanitize_name_preserves_unique_cjk_filenames() -> None:
+    assert _sanitize_name("align_test") == "align_test"
+    n1 = _sanitize_name("第一話")
+    n2 = _sanitize_name("第二話")
+    assert n1 != n2
+    assert n1.startswith("run_")
+    assert _sanitize_name("ep_第一話") != _sanitize_name("ep_第二話")
+
+
+def test_asr_guards_and_srt_cleanup_and_wrapping() -> None:
+    assert compute_qwen_token_budget(1.0, min_tokens=32, max_tokens=256) == 45
+    assert clean_qwen_artifacts("Hello\u200b 00000 ....  world!!!") == "Hello ... world!!"
+    assert is_repetitive("ありがとうございます" * 6) is True
+    assert is_repetitive("今日はいい天気ですね") is False
+    assert script_mismatch("这是一段很长的中文句子测试", "ja") == "chinese_script_mismatch"
+    assert script_mismatch("안녕하세요 반갑습니다", "ko") is None
+    assert detect_script_language("안녕하세요") == "ko"
+    assert detect_script_language("こんにちは") == "ja"
+    assert detect_script_language("你好世界") == "zh"
+    assert detect_script_language("Hello world") == "en"
+
+    assert clean_source_text("ご視聴ありがとうございました。", lang="ja")[0] == ""
+    assert clean_source_text("시청해 주셔서 감사합니다", lang="ko")[0] == ""
+    assert clean_source_text("感谢观看", lang="zh")[0] == ""
+    assert clean_source_text("Thank you for watching!", lang="en")[0] == ""
+    assert clean_source_text("今日はいい天気ですね。", lang="ja")[0] == "今日はいい天気ですね。"
+
+    wrapped = wrap_vietnamese_cue("Hôm nay thời tiết đẹp quá, chúng ta cùng nhau đi dạo ngoài công viên nhé!", max_line_chars=42, max_lines=2)
+    lines = wrapped.splitlines()
+    assert len(lines) == 2
+    assert all(len(line) <= 44 for line in lines)
+
+    aligned_parts = split_long_cue_aligned(
+        0.0,
+        4.0,
+        "今日は本当に天気が良くて気持ちいいですね。みんなで公園へ出かけましょう！",
+        [
+            ("今日", 0.1, 0.4), ("は", 0.4, 0.5), ("本当に", 0.5, 0.9), ("天気", 0.9, 1.2),
+            ("が", 1.2, 1.3), ("良くて", 1.3, 1.6), ("気持ち", 1.6, 1.9), ("いい", 1.9, 2.1),
+            ("ですね", 2.1, 2.3), ("みんなで", 2.4, 2.8), ("公園", 2.8, 3.1), ("へ", 3.1, 3.2),
+            ("出かけましょう", 3.2, 3.8),
+        ],
+        max_chars=24,
+    )
+    assert len(aligned_parts) == 2
+    assert aligned_parts[0][1] <= aligned_parts[1][0] + 1e-6
+    assert aligned_parts[0][2].endswith("。")
+    assert aligned_parts[1][2].startswith("みんなで")

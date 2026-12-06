@@ -10,7 +10,7 @@
     <header class="header">
       <div>
         <h1>Subtitles-Open Live</h1>
-        <p class="subtitle">JA / KO / ZH → EN / VI • 100% Local GPU</p>
+        <p class="subtitle">JA / KO / ZH / EN → EN / VI • 100% Local GPU</p>
       </div>
       <span id="serverDot" class="dot offline" title="Server status"></span>
     </header>
@@ -24,10 +24,11 @@
       <div class="field">
         <label for="sourceLangSelect">Source language</label>
         <select id="sourceLangSelect">
-          <option value="auto">Auto (JA/KO/ZH)</option>
+          <option value="auto">Auto (JA/KO/ZH/EN)</option>
           <option value="ja">Japanese (JA)</option>
           <option value="ko">Korean (KO)</option>
           <option value="zh">Chinese (ZH)</option>
+          <option value="en">English (EN)</option>
         </select>
       </div>
       <div class="field">
@@ -52,9 +53,15 @@
       </select>
     </div>
 
-    <div class="field">
-      <label for="fontSizeRange">Subtitle size: <span id="fontSizeVal">24</span> px</label>
-      <input id="fontSizeRange" type="range" min="18" max="36" step="2" value="24" />
+    <div class="lang-row">
+      <div class="field">
+        <label for="fontSizeRange">Font size: <span id="fontSizeVal">24</span> px</label>
+        <input id="fontSizeRange" type="range" min="18" max="36" step="2" value="24" />
+      </div>
+      <div class="field">
+        <label for="bottomOffsetRange">Bottom offset: <span id="bottomOffsetVal">48</span> px</label>
+        <input id="bottomOffsetRange" type="range" min="16" max="180" step="8" value="48" />
+      </div>
     </div>
 
     <div class="toggles">
@@ -68,7 +75,7 @@
       </label>
       <label class="toggle">
         <input id="showOriginal" type="checkbox" checked />
-        <span>Show original text (JA/KO/ZH)</span>
+        <span>Show original text (source)</span>
       </label>
       <label class="toggle">
         <input id="showLatency" type="checkbox" checked />

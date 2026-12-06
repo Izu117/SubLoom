@@ -1,0 +1,4 @@
+qwen-asr>=0.0.6
+transformers>=4.49.0
+accelerate>=1.0.0
+safetensors>=0.4.5

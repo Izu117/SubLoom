@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install lightweight test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest httpx fastapi pydantic numpy soundfile scipy
+
+      - name: Run Python unit tests
+        shell: pwsh
+        run: python -X utf8 -m pytest tests/ -v
+
+      - name: Run AudioWorklet resampler test
+        shell: pwsh
+        run: node tests/test_worklet.mjs
+
+      - name: Validate Extension JS & manifest
+        shell: pwsh
+        run: |
+          node --check Extension/background.js
+          node --check Extension/offscreen.js
+          node --check Extension/pcm-worklet.js
+          node --check Extension/content.js
+          node --check Extension/popup.js
+          python -X utf8 -c "import json, pathlib; m = json.loads(pathlib.Path('Extension/manifest.json').read_text(encoding='utf-8')); assert m['manifest_version'] == 3; missing = [p for p in m['icons'].values() if not (pathlib.Path('Extension') / p).is_file()]; assert not missing, f'Missing icons: {missing}'"
+
+      - name: Validate PowerShell scripts AST
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem -Filter *.ps1 | ForEach-Object {
+              $tokens = $null; $errs = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs) | Out-Null
+              Write-Host "$($_.Name): $($errs.Count) parse errors"
+              if ($errs.Count -gt 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
+
+      - name: Dry-run downloader planner (GTX & RTX)
+        shell: pwsh
+        run: |
+          python -X utf8 -m Engine.downloader --profile gtx-low --dry-run
+          python -X utf8 -m Engine.downloader --profile rtx-high --dry-run
