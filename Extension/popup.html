@@ -101,9 +101,25 @@
     </div>
 
     <button id="toggleBtn" class="btn primary" disabled>Start live subtitles on this tab</button>
+
+    <section class="history-box" aria-label="Live session transcript">
+      <div class="history-header">
+        <span id="historyCount" class="history-count">Session transcript: 0 lines</span>
+        <button id="clearHistoryBtn" type="button" class="link-btn" disabled>Clear</button>
+      </div>
+      <div class="history-actions">
+        <select id="exportModeSelect" aria-label="SRT export format">
+          <option value="target">Target (.srt)</option>
+          <option value="bilingual">Bilingual (.srt)</option>
+        </select>
+        <button id="exportSrtBtn" type="button" class="btn secondary" disabled>Export .srt</button>
+      </div>
+    </section>
+
     <div id="statusMsg" class="status-msg"></div>
   </div>
 
+  <script src="srt_export.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -81,6 +81,9 @@ if (-not $isSub) {
     $fastMode = $demucsPick.Trim().ToLowerInvariant() -eq "y"
 }
 
+$bilingualPick = Read-Host "Also export bilingual .bilingual.srt (translated + original)? (y/N)"
+$bilingualMode = $bilingualPick.Trim().ToLowerInvariant() -eq "y"
+
 $pronouns = Read-Host "Optional style/tone hint (press Enter to skip)"
 
 $params = @{
@@ -90,6 +93,7 @@ $params = @{
 }
 if ($pronouns.Trim()) { $params["Pronouns"] = $pronouns.Trim() }
 if ($fastMode) { $params["Fast"] = $true }
+if ($bilingualMode) { $params["Bilingual"] = $true }
 
 & (Join-Path $Root "Translate-Sub.ps1") @params
 exit $LASTEXITCODE

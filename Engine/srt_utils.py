@@ -238,6 +238,55 @@ def write_srt(path: Path, cues: Sequence[Cue]) -> None:
     path.write_text(payload, encoding="utf-8")
 
 
+def build_bilingual_cues(
+    src_cues: Sequence[Cue],
+    tgt_cues: Sequence[Cue],
+    *,
+    translated_first: bool = True,
+) -> list[Cue]:
+    """Combine 1-to-1 aligned source and translated cues into bilingual cues."""
+    if len(src_cues) != len(tgt_cues):
+        raise ValueError(
+            f"Cannot build bilingual cues: cue count mismatch ({len(src_cues)} source vs {len(tgt_cues)} target)."
+        )
+    merged: list[Cue] = []
+    for idx, (src_cue, tgt_cue) in enumerate(zip(src_cues, tgt_cues), start=1):
+        src_span = (format_timestamp(src_cue.start), format_timestamp(src_cue.end))
+        tgt_span = (format_timestamp(tgt_cue.start), format_timestamp(tgt_cue.end))
+        if src_span != tgt_span:
+            raise ValueError(
+                f"Cannot build bilingual cues: timestamp mismatch at cue {idx} ({src_span} vs {tgt_span})."
+            )
+        src_text = src_cue.text.strip()
+        tgt_text = tgt_cue.text.strip()
+        if src_text and tgt_text and src_text != tgt_text:
+            body = f"{tgt_text}\n{src_text}" if translated_first else f"{src_text}\n{tgt_text}"
+        else:
+            body = tgt_text or src_text
+        merged.append(
+            Cue(
+                index=idx,
+                start=tgt_cue.start,
+                end=max(tgt_cue.end, tgt_cue.start + 0.05),
+                text=body,
+            )
+        )
+    return merged
+
+
+def write_bilingual_srt(
+    path: Path,
+    src_cues: Sequence[Cue],
+    tgt_cues: Sequence[Cue],
+    *,
+    translated_first: bool = True,
+) -> list[Cue]:
+    """Write a 1-to-1 aligned bilingual UTF-8 SRT file and return the written cues."""
+    cues = build_bilingual_cues(src_cues, tgt_cues, translated_first=translated_first)
+    write_srt(path, cues)
+    return cues
+
+
 def clean_japanese_text(text: str, blacklist: Sequence[str] = ()) -> tuple[str, list[str]]:
     """Remove Whisper/Qwen hallucinations and runaway character loops without altering real words."""
     flags: list[str] = []

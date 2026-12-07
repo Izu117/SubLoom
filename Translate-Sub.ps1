@@ -10,6 +10,7 @@ param(
     [string]$Profile = "auto",
     [string]$Pronouns = "",
     [switch]$Fast,
+    [switch]$Bilingual,
     [switch]$Mux
 )
 
@@ -43,6 +44,7 @@ $ArgsList = @(
 )
 if ($Pronouns) { $ArgsList += @("--pronouns", $Pronouns) }
 if ($Fast) { $ArgsList += "--no-demucs" }
+if ($Bilingual) { $ArgsList += "--bilingual" }
 if ($Mux) { $ArgsList += "--mux" }
 
 Write-Host "==========================================================" -ForegroundColor Cyan

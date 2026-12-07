@@ -1,6 +1,9 @@
+importScripts("srt_export.js");
+
 const DEFAULT_PORT = 8766;
 const OFFSCREEN_PATH = "offscreen.html";
 const SESSION_KEY = "subloomSession";
+const HISTORY_KEY = "subloomLiveHistory";
 
 const DEFAULT_SETTINGS = {
   source_lang: "auto",
@@ -28,7 +31,9 @@ function buildWsUrl(port) {
 let stateLoaded = false;
 let stateLoadPromise = null;
 let lifecycleChain = Promise.resolve();
+let historyWriteChain = Promise.resolve();
 const ccFrames = new Set();
+let liveHistory = SubLoomSrtExport.createEmptyHistory();
 
 const activeState = {
   running: false,
@@ -62,6 +67,19 @@ async function persistState() {
       ccFrames: Array.from(ccFrames)
     }
   }).catch(() => {});
+}
+
+function persistHistory() {
+  if (!chrome.storage || !chrome.storage.local) {
+    return Promise.resolve();
+  }
+  const snapshot = liveHistory;
+  const next = historyWriteChain.then(
+    () => chrome.storage.local.set({ [HISTORY_KEY]: snapshot }).catch(() => {}),
+    () => chrome.storage.local.set({ [HISTORY_KEY]: snapshot }).catch(() => {})
+  );
+  historyWriteChain = next.catch(() => {});
+  return next;
 }
 
 async function hasOffscreenDocument() {
@@ -98,6 +116,14 @@ async function loadStateFromSession() {
             ccFrames.add(fid);
           }
         }
+      }
+    } catch (_) {}
+  }
+  if (chrome.storage && chrome.storage.local) {
+    try {
+      const hData = await chrome.storage.local.get(HISTORY_KEY);
+      if (hData && hData[HISTORY_KEY]) {
+        liveHistory = SubLoomSrtExport.normalizeHistory(hData[HISTORY_KEY]);
       }
     } catch (_) {}
   }
@@ -179,7 +205,7 @@ async function stopLiveCapture(reason = "idle") {
   await notifyContentTab(prevTabId, { type: "LIVE_CONTROL_OVERLAY", visible: false });
 }
 
-async function startLiveCapture(tabId, settings) {
+async function startLiveCapture(tabId, settings, tabMeta) {
   if (activeState.running || (await hasOffscreenDocument())) {
     await stopLiveCapture("restarting");
   }
@@ -236,7 +262,14 @@ async function startLiveCapture(tabId, settings) {
   activeState.lastStatus = "listening";
   activeState.lastError = null;
   ccFrames.clear();
-  await persistState();
+  liveHistory = SubLoomSrtExport.createEmptyHistory({
+    sessionStartedAt: Date.now(),
+    tabTitle: (tabMeta && tabMeta.title) || "",
+    tabUrl: (tabMeta && tabMeta.url) || "",
+    sourceLang: merged.source_lang || "auto",
+    targetLang: merged.target_lang || "en"
+  });
+  await Promise.all([persistState(), persistHistory()]);
 
   await chrome.runtime.sendMessage({ type: "OFFSCREEN_SET_ASR_PAUSED", paused: false }).catch(() => {});
   await notifyContentTab(tabId, {
@@ -287,8 +320,35 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           settings: activeState.settings,
           lastLatencyMs: activeState.lastLatencyMs,
           lastStatus: activeState.lastStatus,
-          lastError: activeState.lastError
+          lastError: activeState.lastError,
+          historyCount: liveHistory.entries.length,
+          historyTargetLang: liveHistory.targetLang
         });
+      });
+    return true;
+  }
+
+  if (msg.type === "GET_HISTORY") {
+    ensureStateLoaded()
+      .catch(() => {})
+      .finally(() => {
+        sendResponse({ ok: true, history: liveHistory });
+      });
+    return true;
+  }
+
+  if (msg.type === "CLEAR_HISTORY") {
+    ensureStateLoaded()
+      .then(async () => {
+        liveHistory = SubLoomSrtExport.createEmptyHistory({
+          sourceLang: activeState.settings.source_lang || "auto",
+          targetLang: activeState.settings.target_lang || "en"
+        });
+        await persistHistory();
+      })
+      .catch(() => {})
+      .finally(() => {
+        sendResponse({ ok: true, historyCount: liveHistory.entries.length });
       });
     return true;
   }
@@ -308,7 +368,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "START_LIVE") {
     serializeLifecycle(async () => {
       await ensureStateLoaded();
-      await startLiveCapture(msg.tabId, msg.settings);
+      await startLiveCapture(msg.tabId, msg.settings, {
+        title: msg.tabTitle || "",
+        url: msg.tabUrl || ""
+      });
     })
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -441,7 +504,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         activeState.lastLatencyMs = payload.total_ms ?? null;
         activeState.lastStatus = "listening";
         activeState.lastError = null;
-        await persistState();
+        liveHistory = SubLoomSrtExport.appendHistoryEntry(liveHistory, payload, Date.now());
+        await Promise.all([persistState(), persistHistory()]);
         if (activeState.running && activeState.tabId != null) {
           await notifyContentTab(activeState.tabId, {
             type: "LIVE_SUBTITLE",

@@ -15,7 +15,7 @@ from typing import Any
 
 from Engine.asr import ASR_BACKENDS, SOURCE_LANGS
 from Engine.config import CACHE_DIR, FFMPEG, OUTPUT_DIR, configure_env, get_active_profile, resolve_llm_path
-from Engine.srt_utils import format_timestamp, mux_softsub, read_srt, read_subtitle_file, write_srt
+from Engine.srt_utils import format_timestamp, mux_softsub, read_srt, read_subtitle_file, write_bilingual_srt, write_srt
 from Engine.translate import TARGET_LANGS, TARGET_LANG_ISO639_2, run_translate_stage, segments_from_subtitle
 
 STAGES = ("audio", "asr", "translate", "mux")
@@ -268,6 +268,11 @@ def run_pipeline(args: argparse.Namespace) -> int:
         )
     )
 
+    out_bilingual: Path | None = None
+    if alignment_ok and bool(getattr(args, "bilingual", False)):
+        out_bilingual = out_dir / f"{stem}.{target_lang}.bilingual.srt"
+        write_bilingual_srt(out_bilingual, src_cues, tgt_cues, translated_first=True)
+
     out_mkv: Path | None = None
     if alignment_ok and args.mux:
         t0 = time.monotonic()
@@ -295,6 +300,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         "outputs": {
             "src_srt": str(out_src),
             "tgt_srt": str(out_tgt),
+            "bilingual_srt": str(out_bilingual) if out_bilingual else None,
             "mkv": str(out_mkv) if out_mkv else None,
         },
     }
@@ -308,7 +314,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if len(tgt_cues) == 0:
         print(f"\n[WARN] No speech cues detected for [{run_name}] — output subtitle file is empty.")
     print(f"\nDONE [{run_name}] in {timings['total_sec']}s | cues={len(tgt_cues)} (aligned={alignment_ok})")
-    print(f"  SRC: {out_src}\n  OUT: {out_tgt}\n  Audit: {report_path}")
+    bilingual_line = f"\n  BILINGUAL: {out_bilingual}" if out_bilingual else ""
+    print(f"  SRC: {out_src}\n  OUT: {out_tgt}{bilingual_line}\n  Audit: {report_path}")
     return 0
 
 
@@ -334,6 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-align", action="store_true")
     parser.add_argument("--no-auto-glossary", action="store_true")
     parser.add_argument("--no-wrap", action="store_true")
+    parser.add_argument("--bilingual", action="store_true", help="Also export bilingual .bilingual.srt (translated + original)")
     parser.add_argument("--mux", action="store_true")
     return parser
 

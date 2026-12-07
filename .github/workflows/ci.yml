@@ -32,13 +32,16 @@ jobs:
         shell: pwsh
         run: python -X utf8 -m pytest tests/ -v
 
-      - name: Run AudioWorklet resampler test
+      - name: Run Extension JS unit tests
         shell: pwsh
-        run: node tests/test_worklet.mjs
+        run: |
+          node tests/test_worklet.mjs
+          node tests/test_extension_export.mjs
 
       - name: Validate Extension JS & manifest
         shell: pwsh
         run: |
+          node --check Extension/srt_export.js
           node --check Extension/background.js
           node --check Extension/offscreen.js
           node --check Extension/pcm-worklet.js

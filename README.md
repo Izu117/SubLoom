@@ -30,8 +30,8 @@
 
 - **4 Source Languages → 11 Global Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), English (`en`), or `auto` detection → **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **French (`fr`)**, **German (`de`)**, **Portuguese (`pt`)**, **Indonesian (`id`)**, **Thai (`th`)**, **Japanese (`ja`)**, **Korean (`ko`)**, and **Chinese (`zh`)**.
 - **Two Modes in One Repo:**
-  1. **Real-Time Browser Overlay (`Extension/` + `Live-Sub.bat`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, and fullscreen-safe Top-Layer Popover rendering.
-  2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
+  1. **Real-Time Browser Overlay (`Extension/` + `Live-Sub.bat`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, fullscreen-safe Top-Layer Popover rendering, and automatic session transcript recording with 1-click **Export `.srt`** (target-only or bilingual) right on the popup.
+  2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` (and optional `.bilingual.srt` via `--bilingual` / `-Bilingual`) files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
 - **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
   - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
   - Automatically installs PyTorch `cu128` for Blackwell RTX 50xx (`sm_120`, including 8–12 GB models like RTX 5060/5070), `cu124` for GTX 10xx–RTX 40xx, and CPU fallback when no NVIDIA GPU is detected.
@@ -80,6 +80,7 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 2. Open **`chrome://extensions`** (Chrome) or **`edge://extensions`** (Edge).
 3. Turn on **Developer mode** → click **Load unpacked** → select the **`Extension`** folder inside this repository.
 4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **SubLoom Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`EN / VI / ES / FR / DE / PT / ID / TH / JA / KO / ZH`), and click **Start live subtitles on this tab**.
+5. After watching (or while live), reopen the **SubLoom Live** popup, choose **Target (`.srt`)** or **Bilingual (`.srt`)**, and click **Export `.srt`** to download the recorded session transcript.
 
 ---
 
@@ -99,15 +100,15 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 # Translate an existing Chinese .srt/.ass/.vtt file to French
 .\Translate-Sub.ps1 -FilePath "C:\Videos\movie.zh.ass" -SourceLang zh -TargetLang fr
 
-# Translate an English lecture/video to Vietnamese or Japanese
-.\Translate-Sub.ps1 -FilePath "C:\Videos\talk.mp4" -SourceLang en -TargetLang vi
+# Translate an English lecture/video to Vietnamese or Japanese (with optional bilingual .bilingual.srt export)
+.\Translate-Sub.ps1 -FilePath "C:\Videos\talk.mp4" -SourceLang en -TargetLang vi -Bilingual
 .\Translate-Sub.ps1 -FilePath "C:\Videos\talk.mp4" -SourceLang en -TargetLang ja
 
 # Override hardware profile manually
 .\Translate-Sub.ps1 -FilePath "C:\Videos\clip.mp4" -Profile gtx-low -TargetLang th
 ```
 
-Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.<target_lang>.srt`, and `audit_report.json`).
+Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.<target_lang>.srt`, optional `*.<target_lang>.bilingual.srt` when `-Bilingual` / `--bilingual` is passed, and `audit_report.json`).
 
 ---
 
@@ -173,8 +174,9 @@ SubLoom/
 # Run Python unit test suite
 Engine\venv\Scripts\python.exe -m pytest tests/ -v
 
-# Run AudioWorklet resampler test (requires Node.js)
+# Run Extension JS unit tests (requires Node.js)
 node tests/test_worklet.mjs
+node tests/test_extension_export.mjs
 
 # Verify local environment and active hardware profile (add --live-only if installed with -LiveOnly)
 Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check

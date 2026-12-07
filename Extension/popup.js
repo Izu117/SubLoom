@@ -11,7 +11,8 @@ const DEFAULT_SETTINGS = {
   fastPathCc: true,
   serverPort: DEFAULT_PORT,
   fontSize: 24,
-  bottomOffset: 48
+  bottomOffset: 48,
+  exportMode: "target"
 };
 
 const el = {
@@ -32,6 +33,10 @@ const el = {
   showLatency: document.getElementById("showLatency"),
   portInput: document.getElementById("portInput"),
   toggleBtn: document.getElementById("toggleBtn"),
+  historyCount: document.getElementById("historyCount"),
+  clearHistoryBtn: document.getElementById("clearHistoryBtn"),
+  exportModeSelect: document.getElementById("exportModeSelect"),
+  exportSrtBtn: document.getElementById("exportSrtBtn"),
   statusMsg: document.getElementById("statusMsg")
 };
 
@@ -41,6 +46,7 @@ let isBusy = false;
 let healthSeq = 0;
 let healthAbort = null;
 let localErrorPinned = false;
+let historyLineCount = 0;
 
 function normalizePort(raw) {
   const num = Number(raw);
@@ -63,7 +69,8 @@ function readFormSettings() {
     drafts: el.drafts.checked,
     showOriginal: el.showOriginal.checked,
     showLatency: el.showLatency.checked,
-    serverPort: normalizePort(el.portInput.value)
+    serverPort: normalizePort(el.portInput.value),
+    exportMode: el.exportModeSelect.value === "bilingual" ? "bilingual" : "target"
   };
 }
 
@@ -81,6 +88,28 @@ function applyFormSettings(s) {
   el.showOriginal.checked = s.showOriginal !== false;
   el.showLatency.checked = s.showLatency !== false;
   el.portInput.value = String(normalizePort(s.serverPort));
+  el.exportModeSelect.value = s.exportMode === "bilingual" ? "bilingual" : "target";
+}
+
+function renderHistoryControls(count) {
+  const safeCount = Math.max(0, Number(count) || 0);
+  historyLineCount = safeCount;
+  const label = safeCount === 1 ? "1 line" : `${safeCount} lines`;
+  el.historyCount.textContent = `Session transcript: ${label}`;
+  el.exportSrtBtn.disabled = safeCount === 0;
+  el.clearHistoryBtn.disabled = safeCount === 0;
+}
+
+function triggerSrtDownload(filename, srtText) {
+  const blob = new Blob([srtText], { type: "application/x-subrip;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
 function setStatus(text, isErr = false) {
@@ -179,6 +208,7 @@ async function refreshBackgroundState() {
     }
     if (state) {
       isRunning = Boolean(state.running);
+      renderHistoryControls(state.historyCount ?? 0);
       if (state.lastError) {
         localErrorPinned = false;
         setStatus(state.lastError, true);
@@ -205,8 +235,12 @@ async function saveAndPushConfig() {
 }
 
 async function init() {
-  const stored = await chrome.storage.local.get(["subloomSettings", "subtitlesOpenSettings"]);
+  const stored = await chrome.storage.local.get(["subloomSettings", "subtitlesOpenSettings", "subloomLiveHistory"]);
   applyFormSettings({ ...DEFAULT_SETTINGS, ...(stored.subtitlesOpenSettings || {}), ...(stored.subloomSettings || {}) });
+  if (stored.subloomLiveHistory) {
+    const initialHistory = SubLoomSrtExport.normalizeHistory(stored.subloomLiveHistory);
+    renderHistoryControls(initialHistory.entries.length);
+  }
 
   for (const inputEl of [
     el.sourceLangSelect,
@@ -219,7 +253,8 @@ async function init() {
     el.drafts,
     el.showOriginal,
     el.showLatency,
-    el.portInput
+    el.portInput,
+    el.exportModeSelect
   ]) {
     inputEl.addEventListener("change", () => {
       localErrorPinned = false;
@@ -248,7 +283,12 @@ async function init() {
       if (isRunning) {
         await chrome.runtime.sendMessage({ type: "STOP_LIVE" });
         isRunning = false;
-        setStatus("Stopped.");
+        localErrorPinned = true;
+        setStatus(
+          historyLineCount > 0
+            ? `Stopped. ${historyLineCount} line(s) ready to export.`
+            : "Stopped."
+        );
       } else {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!tab || tab.id == null) {
@@ -259,12 +299,15 @@ async function init() {
         const resp = await chrome.runtime.sendMessage({
           type: "START_LIVE",
           tabId: tab.id,
+          tabTitle: tab.title || "",
+          tabUrl: tab.url || "",
           settings
         });
         if (!resp || !resp.ok) {
           throw new Error((resp && resp.error) || "Failed to start capture.");
         }
         isRunning = true;
+        renderHistoryControls(0);
         setStatus("Capturing tab audio & translating live…");
       }
     } catch (err) {
@@ -273,6 +316,56 @@ async function init() {
     } finally {
       isBusy = false;
       renderButton();
+      refreshBackgroundState().catch(() => {});
+    }
+  });
+
+  el.exportSrtBtn.addEventListener("click", async () => {
+    try {
+      let history = null;
+      try {
+        const resp = await chrome.runtime.sendMessage({ type: "GET_HISTORY" });
+        if (resp && resp.ok && resp.history) {
+          history = resp.history;
+        }
+      } catch (_) {}
+      if (!history && chrome.storage && chrome.storage.local) {
+        const storedHistory = await chrome.storage.local.get("subloomLiveHistory");
+        history = storedHistory && storedHistory.subloomLiveHistory;
+      }
+      const normalized = SubLoomSrtExport.normalizeHistory(history);
+      renderHistoryControls(normalized.entries.length);
+      if (normalized.entries.length === 0) {
+        localErrorPinned = true;
+        setStatus("No subtitles recorded yet.", true);
+        return;
+      }
+      const bilingual = el.exportModeSelect.value === "bilingual";
+      const srtText = SubLoomSrtExport.serializeLiveHistoryToSrt(normalized, { bilingual });
+      if (!srtText) {
+        localErrorPinned = true;
+        setStatus("No valid subtitle lines to export.", true);
+        return;
+      }
+      const filename = SubLoomSrtExport.buildExportFilename(normalized, { bilingual });
+      triggerSrtDownload(filename, srtText);
+      localErrorPinned = true;
+      setStatus(`Exported ${normalized.entries.length} line(s) → ${filename}`);
+    } catch (err) {
+      localErrorPinned = true;
+      setStatus(err?.message || String(err), true);
+    }
+  });
+
+  el.clearHistoryBtn.addEventListener("click", async () => {
+    try {
+      await chrome.runtime.sendMessage({ type: "CLEAR_HISTORY" });
+      renderHistoryControls(0);
+      localErrorPinned = true;
+      setStatus("Session transcript cleared.");
+    } catch (err) {
+      localErrorPinned = true;
+      setStatus(err?.message || String(err), true);
     }
   });
 

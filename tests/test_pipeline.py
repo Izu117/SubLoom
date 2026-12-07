@@ -16,15 +16,17 @@ from Engine.asr_guards import (
     is_repetitive,
     script_mismatch,
 )
-from Engine.pipeline import _sanitize_name
+from Engine.pipeline import _sanitize_name, build_parser
 from Engine.srt_utils import (
     Cue,
+    build_bilingual_cues,
     clean_source_text,
     read_ass,
     read_srt,
     read_vtt,
     split_long_cue_aligned,
     wrap_vietnamese_cue,
+    write_bilingual_srt,
     write_srt,
 )
 from Engine.translate import (
@@ -493,3 +495,132 @@ def test_pipeline_mux_uses_iso639_2_for_global_target_lang(
     )
     assert pipe.run_pipeline(ns) == 0
     assert mux_langs == ["spa"]
+
+
+def test_build_and_write_bilingual_srt_and_validation(tmp_path: Path) -> None:
+    src_cues = [
+        Cue(1, 0.0, 2.0, "おはようございます"),
+        Cue(2, 2.5, 4.5, "OK"),
+        Cue(3, 5.0, 8.0, "今日はいい天気ですね"),
+    ]
+    tgt_cues = [
+        Cue(1, 0.0, 2.0, "Chào buổi sáng"),
+        Cue(2, 2.5, 4.5, "OK"),
+        Cue(3, 5.0, 8.0, "Hôm nay thời tiết\nthật đẹp nhỉ"),
+    ]
+
+    out_path = tmp_path / "episode01.vi.bilingual.srt"
+    written = write_bilingual_srt(out_path, src_cues, tgt_cues, translated_first=True)
+    assert len(written) == 3
+    assert written[0].text == "Chào buổi sáng\nおはようございます"
+    # Identical source and target text must not be duplicated onto two lines
+    assert written[1].text == "OK"
+    assert written[2].text == "Hôm nay thời tiết\nthật đẹp nhỉ\n今日はいい天気ですね"
+
+    reloaded = read_srt(out_path)
+    assert [c.text for c in reloaded] == [c.text for c in written]
+
+    src_first = build_bilingual_cues(src_cues[:1], tgt_cues[:1], translated_first=False)
+    assert src_first[0].text == "おはようございます\nChào buổi sáng"
+
+    with pytest.raises(ValueError, match="cue count mismatch"):
+        build_bilingual_cues(src_cues, tgt_cues[:2])
+
+    shifted_tgt = [Cue(1, 0.25, 2.0, "Chào buổi sáng")]
+    with pytest.raises(ValueError, match="timestamp mismatch"):
+        build_bilingual_cues(src_cues[:1], shifted_tgt)
+
+
+def test_pipeline_bilingual_export_and_alignment_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import Engine.pipeline as pipe
+
+    # CLI parser exposes --bilingual (default False)
+    parsed_default = build_parser().parse_args(["--input", "sample.mp4"])
+    assert parsed_default.bilingual is False
+    parsed_bilingual = build_parser().parse_args(["--input", "sample.mp4", "--bilingual"])
+    assert parsed_bilingual.bilingual is True
+
+    # PowerShell wrapper exposes -Bilingual and forwards --bilingual
+    repo_root = Path(__file__).resolve().parents[1]
+    ps1_text = (repo_root / "Translate-Sub.ps1").read_text(encoding="utf-8")
+    assert "[switch]$Bilingual" in ps1_text
+    assert "--bilingual" in ps1_text
+
+    sub_in = tmp_path / "clip.srt"
+    write_srt(sub_in, [Cue(1, 0.0, 2.0, "こんにちは"), Cue(2, 2.5, 4.5, "ありがとう")])
+
+    def _fake_translate_ok(
+        segments_path: Path,
+        out_srt: Path,
+        audit_out: Path,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        write_srt(out_srt, [Cue(1, 0.0, 2.0, "Xin chào"), Cue(2, 2.5, 4.5, "Cảm ơn")])
+        audit_out.write_text('{"total_cues": 2}\n', encoding="utf-8")
+        return {"total_cues": 2}
+
+    monkeypatch.setattr(pipe, "CACHE_DIR", tmp_path / "Cache")
+    monkeypatch.setattr(pipe, "OUTPUT_DIR", tmp_path / "Output")
+    monkeypatch.setattr(pipe, "run_translate_stage", _fake_translate_ok)
+
+    # 1) Default (bilingual=False): no .bilingual.srt file created
+    ns_plain = argparse.Namespace(
+        input=sub_in,
+        run="plain_run",
+        profile="gtx-low",
+        source_lang="ja",
+        target_lang="vi",
+        asr=None,
+        llm=None,
+        start=None,
+        duration=None,
+        no_demucs=True,
+        from_stage=None,
+        glossary=None,
+        pronouns=None,
+        batch_size=8,
+        gpu_layers=99,
+        no_align=True,
+        no_auto_glossary=True,
+        no_wrap=True,
+        bilingual=False,
+        mux=False,
+    )
+    assert pipe.run_pipeline(ns_plain) == 0
+    plain_dir = tmp_path / "Output" / "plain_run"
+    assert not (plain_dir / "clip.vi.bilingual.srt").exists()
+    plain_audit = json.loads((plain_dir / "audit_report.json").read_text(encoding="utf-8"))
+    assert plain_audit["outputs"]["bilingual_srt"] is None
+
+    # 2) Bilingual enabled (bilingual=True): writes *.vi.bilingual.srt + records in audit_report.json
+    ns_bi = argparse.Namespace(**{**vars(ns_plain), "run": "bi_run", "bilingual": True})
+    assert pipe.run_pipeline(ns_bi) == 0
+    bi_dir = tmp_path / "Output" / "bi_run"
+    bi_path = bi_dir / "clip.vi.bilingual.srt"
+    assert bi_path.is_file()
+    bi_cues = read_srt(bi_path)
+    assert len(bi_cues) == 2
+    assert bi_cues[0].text == "Xin chào\nこんにちは"
+    assert bi_cues[1].text == "Cảm ơn\nありがとう"
+    bi_audit = json.loads((bi_dir / "audit_report.json").read_text(encoding="utf-8"))
+    assert bi_audit["outputs"]["bilingual_srt"] == str(bi_path)
+
+    # 3) Alignment mismatch must NOT emit a broken .bilingual.srt
+    def _fake_translate_shifted(
+        segments_path: Path,
+        out_srt: Path,
+        audit_out: Path,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        write_srt(out_srt, [Cue(1, 0.5, 2.0, "Xin chào"), Cue(2, 2.5, 4.5, "Cảm ơn")])
+        audit_out.write_text('{"total_cues": 2}\n', encoding="utf-8")
+        return {"total_cues": 2}
+
+    monkeypatch.setattr(pipe, "run_translate_stage", _fake_translate_shifted)
+    ns_bad = argparse.Namespace(**{**vars(ns_bi), "run": "bi_bad_align"})
+    with pytest.raises(RuntimeError, match="1-to-1 subtitle alignment mismatch"):
+        pipe.run_pipeline(ns_bad)
+    assert not (tmp_path / "Output" / "bi_bad_align" / "clip.vi.bilingual.srt").exists()
