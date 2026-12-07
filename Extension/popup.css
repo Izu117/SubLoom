@@ -38,6 +38,19 @@ body {
   justify-content: space-between;
 }
 
+.title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.logo-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
 h1 {
   margin: 0;
   font-size: 15px;

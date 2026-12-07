@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Extension/icons/icon128.png" alt="Subtitles-Open Logo" width="76" height="76" />
+<img src="docs/logo.png" alt="Subtitles-Open Logo" width="84" height="84" />
 
 # Subtitles-Open
 
@@ -155,7 +155,7 @@ Subtitles-Open/
 │   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH/EN -> EN/VI)
 │   └── live_server.py      # Loopback FastAPI + WebSocket server (127.0.0.1:8766)
 ├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension (+ icons/)
-├── docs/                   # Preview screenshots for README
+├── docs/                   # Brand logo & preview screenshots for README
 ├── tests/                  # Unit tests (pytest + Node.js AudioWorklet test)
 ├── requirements.txt        # Core Python dependencies (used by setup.ps1)
 ├── requirements-rtx.txt    # Additional Qwen3-ASR dependencies for RTX profiles
