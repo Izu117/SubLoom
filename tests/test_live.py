@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+import threading
+import time
 from typing import Any
+from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 import numpy as np
@@ -14,6 +17,7 @@ from Engine.live_draft import HypothesisBuffer
 from Engine.live_server import ServerRuntimeInfo, compute_safe_gpu_layers, create_app
 from Engine.live_translator import LiveTranslator, VALID_TARGET_LANGS, normalize_routing
 from Engine.live_vad import StreamingSpeechSegmenter
+from Engine.offline_jobs import OfflineJob, OfflineJobManager, sanitize_upload_filename
 
 
 class _MockLiveLLM:
@@ -337,3 +341,188 @@ def test_live_server_supports_all_global_target_langs() -> None:
             err = ws.receive_json()
             assert err["type"] == "error"
             assert "Unsupported target_lang" in err["message"]
+
+
+def test_web_ui_assets_status_and_offline_jobs(tmp_path: Path) -> None:
+    assert sanitize_upload_filename("../../folder\\日本語_ep01.srt") == "日本語_ep01.srt"
+    with pytest.raises(ValueError):
+        sanitize_upload_filename("malware.exe")
+
+    out_root = tmp_path / "out"
+    upload_root = tmp_path / "uploads"
+
+    def _mock_runner(job: OfflineJob, on_log: Any, cancel_event: threading.Event) -> dict[str, Any]:
+        on_log("[Stage 3/translate] Translating subtitles...")
+        run_dir = out_root / job.run_name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        src_srt = run_dir / f"{job.input_path.stem}.ja.srt"
+        tgt_srt = run_dir / f"{job.input_path.stem}.{job.target_lang}.srt"
+        bi_srt = run_dir / f"{job.input_path.stem}.{job.target_lang}.bilingual.srt"
+        audit_json = run_dir / "audit_report.json"
+
+        src_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nこんにちは\n", encoding="utf-8")
+        tgt_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nHello\n", encoding="utf-8")
+        outputs: dict[str, str | None] = {
+            "src_srt": str(src_srt),
+            "tgt_srt": str(tgt_srt),
+            "bilingual_srt": None,
+            "mkv": None,
+            "audit_json": str(audit_json),
+        }
+        if job.bilingual:
+            bi_srt.write_text("1\n00:00:00,000 --> 00:00:02,000\nHello\nこんにちは\n", encoding="utf-8")
+            outputs["bilingual_srt"] = str(bi_srt)
+        audit_json.write_text('{"tgt_cues": 1, "alignment_1to1": true}\n', encoding="utf-8")
+        on_log(f"DONE [{job.run_name}] in 0.1s | cues=1 (aligned=True)")
+        return {"cues_count": 1, "alignment_ok": True, "outputs": outputs}
+
+    manager = OfflineJobManager(upload_dir=upload_root, output_dir=out_root, runner=_mock_runner)
+    llm = _MockLiveLLM(lambda _p: {"text": "Hello"})
+    app = create_app(
+        asr_engine=_MockAsr(),
+        llm_client=llm,
+        server_info=ServerRuntimeInfo(
+            hardware_profile="rtx-mid",
+            asr_name="qwen3-0.6b",
+            llm_name="HY-MT1.5-7B-Q4_K_M.gguf",
+            llm_profile="hy-mt-7b",
+            gpu_layers=99,
+            llama_backend="cuda",
+            gpu_name="NVIDIA GeForce RTX 4070",
+        ),
+        job_manager=manager,
+    )
+
+    try:
+        with TestClient(app) as client:
+            idx = client.get("/")
+            assert idx.status_code == 200
+            assert "SubLoom" in idx.text
+            assert client.get("/ui/app.css").status_code == 200
+            assert client.get("/ui/app.js").status_code == 200
+            assert client.get("/ui/logo.png").status_code == 200
+            assert client.get("/ui/nonexistent.txt").status_code == 404
+
+            # Active WS session telemetry shows up in /api/status
+            with client.websocket_connect("/ws/live") as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_json({"type": "config", "source_lang": "ja", "target_lang": "vi"})
+                assert ws.receive_json()["state"] == "configured"
+                ws.send_json({"type": "cc", "text": "こんにちは", "lang": "ja"})
+                assert ws.receive_json()["type"] == "subtitle"
+
+                st = client.get("/api/status").json()
+                assert st["gpu_name"] == "NVIDIA GeForce RTX 4070"
+                assert st["active_sessions"] == 1
+                assert len(st["sessions"]) == 1
+                assert st["sessions"][0]["source_lang"] == "ja"
+                assert st["sessions"][0]["target_lang"] == "vi"
+                assert st["sessions"][0]["cues"] == 1
+
+            # Validation guards on /api/offline/jobs
+            assert (
+                client.post(
+                    "/api/offline/jobs",
+                    headers={"Origin": "https://evil.example", "X-Filename": "sample.srt"},
+                    content=b"1\n00:00:00,000 --> 00:00:01,000\nhi\n",
+                ).status_code
+                == 403
+            )
+            assert (
+                client.post(
+                    "/api/offline/jobs",
+                    headers={"X-Filename": "bad.exe"},
+                    content=b"MZ",
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/api/offline/jobs",
+                    headers={"X-Filename": "empty.srt"},
+                    content=b"",
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/api/offline/jobs?mux=true",
+                    headers={"X-Filename": "sample.srt"},
+                    content=b"1\n00:00:00,000 --> 00:00:01,000\nhi\n",
+                ).status_code
+                == 400
+            )
+
+            # Successful UTF-8 filename upload with bilingual output & artifact downloads
+            res = client.post(
+                "/api/offline/jobs?source_lang=ja&target_lang=en&bilingual=true",
+                headers={"X-Filename": quote("東京_ep01.srt")},
+                content="1\n00:00:00,000 --> 00:00:02,000\nこんにちは\n".encode("utf-8"),
+            )
+            assert res.status_code == 202
+            job_id = res.json()["id"]
+
+            deadline = time.monotonic() + 5.0
+            final_job: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                final_job = client.get(f"/api/offline/jobs/{job_id}").json()
+                if final_job["status"] in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(0.05)
+
+            assert final_job["status"] == "completed"
+            assert final_job["cues_count"] == 1
+            assert final_job["alignment_ok"] is True
+            assert "tgt" in final_job["downloads"]
+            assert "bilingual" in final_job["downloads"]
+            assert "audit" in final_job["downloads"]
+
+            dl_tgt = client.get(final_job["downloads"]["tgt"])
+            assert dl_tgt.status_code == 200
+            assert "Hello" in dl_tgt.text
+
+            dl_bi = client.get(final_job["downloads"]["bilingual"])
+            assert dl_bi.status_code == 200
+            assert "こんにちは" in dl_bi.text
+    finally:
+        manager.shutdown()
+
+
+def test_offline_job_cancellation(tmp_path: Path) -> None:
+    started = threading.Event()
+
+    def _blocking_runner(job: OfflineJob, on_log: Any, cancel_event: threading.Event) -> dict[str, Any]:
+        started.set()
+        cancel_event.wait(timeout=5.0)
+        return {"cancelled": True}
+
+    manager = OfflineJobManager(
+        upload_dir=tmp_path / "uploads",
+        output_dir=tmp_path / "out",
+        runner=_blocking_runner,
+    )
+    app = create_app(asr_engine=_MockAsr(), llm_client=_MockLiveLLM(lambda _p: {"text": "ok"}), job_manager=manager)
+    try:
+        with TestClient(app) as client:
+            res = client.post(
+                "/api/offline/jobs?source_lang=ja&target_lang=en",
+                headers={"X-Filename": "clip.srt"},
+                content=b"1\n00:00:00,000 --> 00:00:01,000\ntest\n",
+            )
+            assert res.status_code == 202
+            job_id = res.json()["id"]
+            assert started.wait(timeout=3.0)
+
+            cancel_res = client.post(f"/api/offline/jobs/{job_id}/cancel")
+            assert cancel_res.status_code == 200
+
+            deadline = time.monotonic() + 3.0
+            state = ""
+            while time.monotonic() < deadline:
+                state = client.get(f"/api/offline/jobs/{job_id}").json()["status"]
+                if state == "cancelled":
+                    break
+                time.sleep(0.05)
+            assert state == "cancelled"
+    finally:
+        manager.shutdown()

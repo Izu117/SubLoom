@@ -12,7 +12,7 @@ $VenvDir = Join-Path $Root "Engine\venv"
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  SubLoom Setup (JA / KO / ZH / EN -> EN / VI)" -ForegroundColor Cyan
+Write-Host "  SubLoom Setup (JA / KO / ZH / EN -> 11 Global Languages)" -ForegroundColor Cyan
 Write-Host "  100% Local Offline & Live Subtitles for GTX & RTX GPUs" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
@@ -168,9 +168,9 @@ try {
 Write-Host ""
 if ($CheckCode -eq 0) {
     Write-Host "Setup complete! Next steps:" -ForegroundColor Green
-    Write-Host "  1. Double-click Live-Sub.bat to start the local live subtitle server (port 8766)."
+    Write-Host "  1. Double-click Live-Sub.bat to start the local server & Web UI (http://127.0.0.1:8766)."
     Write-Host "  2. In Chrome/Edge, open chrome://extensions -> Enable Developer Mode -> Load unpacked -> select the 'Extension' folder."
-    Write-Host "  3. Or drag-and-drop any video/subtitle onto Translate-Sub.bat for offline SRT generation."
+    Write-Host "  3. Drag-and-drop files in the Web UI (http://127.0.0.1:8766) or onto Translate-Sub.bat for offline SRT generation."
 } else {
     Write-Host "Setup finished with warnings (exit code $CheckCode). Review output above." -ForegroundColor Yellow
 }

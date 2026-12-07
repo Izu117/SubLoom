@@ -15,9 +15,12 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Protocol
+from urllib.parse import unquote
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 import numpy as np
 from pydantic import BaseModel
 
@@ -32,19 +35,32 @@ from Engine.asr_guards import (
 from Engine.config import (
     ASR_MODEL_SPECS,
     CACHE_DIR,
+    ROOT,
     configure_env,
     get_active_profile,
     register_cuda_dlls,
     resolve_llm_path,
 )
-from Engine.hardware import detect_gpu_info, resolve_runtime_flags
+from Engine.hardware import HARDWARE_PROFILES, detect_gpu_info, resolve_runtime_flags
 from Engine.live_draft import HypothesisBuffer
 from Engine.live_translator import LiveTranslator, VALID_SOURCE_LANGS, VALID_TARGET_LANGS
 from Engine.live_vad import SAMPLE_RATE, SpeechSegment, StreamingSpeechSegmenter
 from Engine.llm import llama_server
+from Engine.offline_jobs import (
+    ALLOWED_OFFLINE_EXTENSIONS,
+    OfflineJobManager,
+    SUBTITLE_EXTENSIONS,
+    sanitize_upload_filename,
+)
 from Engine.translate import JsonChatClient
 
 _QWEN_HINT_MAP = {"ja": "Japanese", "ko": "Korean", "zh": "Chinese", "en": "English"}
+WEB_DIR = Path(__file__).resolve().parent / "web"
+_UI_ASSETS: dict[str, tuple[Path, str]] = {
+    "app.css": (WEB_DIR / "app.css", "text/css; charset=utf-8"),
+    "app.js": (WEB_DIR / "app.js", "application/javascript; charset=utf-8"),
+    "logo.png": (ROOT / "docs" / "logo.png", "image/png"),
+}
 
 
 class AsrEngineProtocol(Protocol):
@@ -59,6 +75,7 @@ class ServerRuntimeInfo:
     llm_profile: str
     gpu_layers: int
     llama_backend: str = "cuda"
+    gpu_name: str = ""
 
 
 class TranslateTextRequest(BaseModel):
@@ -277,8 +294,9 @@ def create_app(
     server_info: ServerRuntimeInfo | None = None,
     *,
     lifespan: Any = None,
+    job_manager: OfflineJobManager | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="SubLoom Live Server", version="1.1.0", lifespan=lifespan)
+    app = FastAPI(title="SubLoom Live Server", version="1.2.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^(chrome-extension://[a-z0-9-]+|extension://[a-z0-9-]+|https?://(127\.0\.0\.1|localhost)(:\d+)?)$",
@@ -297,14 +315,17 @@ def create_app(
     )
     app.state.gpu_lock = asyncio.Lock()
     app.state.gpu_thread_lock = threading.Lock()
+    app.state.started_at = time.time()
+    app.state.sessions: dict[str, dict[str, Any]] = {}
     app.state.active_sessions = 0
+    app.state.job_manager = job_manager or OfflineJobManager()
 
-    @app.get("/health")
-    async def health() -> dict[str, Any]:
+    def _build_health_payload() -> dict[str, Any]:
         info: ServerRuntimeInfo = app.state.server_info
         return {
             "status": "ok" if (app.state.asr_engine and app.state.llm_client) else "starting",
             "service": "subloom",
+            "gpu_name": info.gpu_name or ("CPU / Unknown GPU" if info.llama_backend == "cpu" else ""),
             "hardware_profile": info.hardware_profile,
             "llama_backend": info.llama_backend,
             "asr": info.asr_name,
@@ -312,10 +333,140 @@ def create_app(
             "llm_profile": info.llm_profile,
             "gpu_layers": info.gpu_layers,
             "active_sessions": app.state.active_sessions,
+            "offline_jobs_active": app.state.job_manager.active_count(),
+            "uptime_sec": int(max(0.0, time.time() - app.state.started_at)),
             "supported_source_langs": list(VALID_SOURCE_LANGS),
             "supported_target_langs": list(VALID_TARGET_LANGS),
             **query_vram_mb(),
         }
+
+    @app.get("/", include_in_schema=False)
+    async def web_index() -> FileResponse:
+        index_path = WEB_DIR / "index.html"
+        if not index_path.is_file():
+            raise HTTPException(status_code=404, detail="Web UI assets not found")
+        return FileResponse(index_path, media_type="text/html; charset=utf-8")
+
+    @app.get("/ui/{asset_name}", include_in_schema=False)
+    async def web_asset(asset_name: str) -> FileResponse:
+        entry = _UI_ASSETS.get(asset_name)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        path, media_type = entry
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Asset missing on disk")
+        return FileResponse(path, media_type=media_type)
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return _build_health_payload()
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        sessions_list = sorted(app.state.sessions.values(), key=lambda s: s["connected_at"], reverse=True)
+        return {
+            **_build_health_payload(),
+            "sessions": sessions_list,
+            "jobs": app.state.job_manager.list_jobs(),
+            "supported_extensions": list(ALLOWED_OFFLINE_EXTENSIONS),
+            "subtitle_extensions": list(SUBTITLE_EXTENSIONS),
+        }
+
+    @app.post("/api/offline/jobs")
+    async def create_offline_job(
+        request: Request,
+        source_lang: str = "auto",
+        target_lang: str = "en",
+        fast: bool = False,
+        bilingual: bool = False,
+        mux: bool = False,
+        pronouns: str = "",
+    ) -> JSONResponse:
+        if not _is_allowed_origin(request.headers.get("origin")):
+            raise HTTPException(status_code=403, detail="Origin not allowed")
+
+        norm_src = source_lang.strip().lower()
+        norm_tgt = target_lang.strip().lower()
+        if norm_src not in VALID_SOURCE_LANGS:
+            raise HTTPException(status_code=400, detail=f"Unsupported source_lang: {source_lang}")
+        if norm_tgt not in VALID_TARGET_LANGS:
+            raise HTTPException(status_code=400, detail=f"Unsupported target_lang: {target_lang}")
+
+        raw_name = unquote(request.headers.get("x-filename", "")).strip()
+        try:
+            safe_name = sanitize_upload_filename(raw_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        ext = Path(safe_name).suffix.lower()
+        if mux and ext in SUBTITLE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Cannot mux soft-sub MKV when input is a subtitle file")
+
+        manager: OfflineJobManager = app.state.job_manager
+        job_id, dest_path = manager.allocate_upload_path(safe_name)
+        total_bytes = 0
+        try:
+            with dest_path.open("wb") as fh:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    total_bytes += len(chunk)
+        except Exception as exc:
+            with suppress(OSError):
+                dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Failed to receive upload: {exc}") from exc
+
+        if total_bytes <= 0:
+            with suppress(OSError):
+                dest_path.unlink(missing_ok=True)
+                dest_path.parent.rmdir()
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        info: ServerRuntimeInfo = app.state.server_info
+        active_profile = info.hardware_profile if info.hardware_profile in HARDWARE_PROFILES else "auto"
+        job = manager.submit_job(
+            job_id=job_id,
+            filename=safe_name,
+            input_path=dest_path,
+            source_lang=norm_src,
+            target_lang=norm_tgt,
+            profile=active_profile,
+            fast=fast,
+            bilingual=bilingual,
+            mux=mux,
+            pronouns=pronouns[:200],
+            size_bytes=total_bytes,
+        )
+        return JSONResponse(job.to_dict(), status_code=202)
+
+    @app.get("/api/offline/jobs")
+    async def list_offline_jobs() -> dict[str, Any]:
+        return {"jobs": app.state.job_manager.list_jobs()}
+
+    @app.get("/api/offline/jobs/{job_id}")
+    async def get_offline_job(job_id: str) -> dict[str, Any]:
+        job = app.state.job_manager.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.to_dict()
+
+    @app.post("/api/offline/jobs/{job_id}/cancel")
+    async def cancel_offline_job(job_id: str, request: Request) -> dict[str, Any]:
+        if not _is_allowed_origin(request.headers.get("origin")):
+            raise HTTPException(status_code=403, detail="Origin not allowed")
+        job = app.state.job_manager.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job.to_dict()
+
+    @app.get("/api/offline/jobs/{job_id}/download/{kind}")
+    async def download_offline_artifact(job_id: str, kind: str) -> FileResponse:
+        resolved = app.state.job_manager.resolve_download(job_id, kind)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Output file not available")
+        file_path, download_name = resolved
+        return FileResponse(file_path, filename=download_name, media_type="application/octet-stream")
 
     @app.post("/api/translate-text")
     async def translate_text(req: TranslateTextRequest, request: Request) -> dict[str, Any]:
@@ -359,7 +510,18 @@ def create_app(
             await websocket.close(code=1013)
             return
 
-        app.state.active_sessions += 1
+        session_id = uuid.uuid4().hex[:8]
+        session_meta: dict[str, Any] = {
+            "id": session_id,
+            "connected_at": round(time.time(), 3),
+            "source_lang": "auto",
+            "target_lang": "en",
+            "state": "listening",
+            "cues": 0,
+            "last_ms": None,
+        }
+        app.state.sessions[session_id] = session_meta
+        app.state.active_sessions = len(app.state.sessions)
         worker_task: asyncio.Task[None] | None = None
         try:
             segmenter = StreamingSpeechSegmenter(threshold=0.35)
@@ -428,6 +590,7 @@ def create_app(
                                 if kind == "segment":
                                     seg: SpeechSegment = payload
                                     draft_buf.reset()
+                                    session_meta["state"] = "processing"
                                     await _send_safe({"type": "status", "state": "processing"})
                                     raw_text, det_lang, asr_ms = await _run_on_gpu(
                                         app.state.gpu_lock,
@@ -457,6 +620,10 @@ def create_app(
                                         continue
                                     cue_id = next_cue_id
                                     next_cue_id += 1
+                                    total_ms = asr_ms + int(tr.get("llm_ms", 0))
+                                    session_meta["cues"] += 1
+                                    session_meta["last_ms"] = total_ms
+                                    session_meta["state"] = "listening"
                                     await _send_safe(
                                         {
                                             "type": "subtitle",
@@ -467,7 +634,7 @@ def create_app(
                                             "target_lang": tr["target_lang"],
                                             "asr_ms": asr_ms,
                                             "llm_ms": tr["llm_ms"],
-                                            "total_ms": asr_ms + int(tr.get("llm_ms", 0)),
+                                            "total_ms": total_ms,
                                             "audio_sec": seg.duration_sec,
                                             "forced_split": seg.forced_split,
                                         }
@@ -492,6 +659,9 @@ def create_app(
                                         continue
                                     cue_id = next_cue_id
                                     next_cue_id += 1
+                                    session_meta["cues"] += 1
+                                    session_meta["last_ms"] = tr["llm_ms"]
+                                    session_meta["state"] = "listening"
                                     await _send_safe(
                                         {
                                             "type": "subtitle",
@@ -607,6 +777,8 @@ def create_app(
                             await _send_safe({"type": "error", "message": "Invalid vad_threshold"})
                             continue
                     translator.configure(source_lang=src_val, target_lang=tgt_val, pronouns=pron_val)
+                    session_meta["source_lang"] = translator.source_lang
+                    session_meta["target_lang"] = translator.target_lang
                     if new_threshold is not None:
                         segmenter.set_threshold(new_threshold)
                     if "drafts" in ctrl and ctrl["drafts"] is not None:
@@ -654,7 +826,8 @@ def create_app(
                 worker_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker_task
-            app.state.active_sessions = max(0, app.state.active_sessions - 1)
+            app.state.sessions.pop(session_id, None)
+            app.state.active_sessions = len(app.state.sessions)
 
     return app
 
@@ -666,6 +839,7 @@ def build_runtime_app(
     llm_override: str | None = None,
     ctx_size: int | None = None,
     gpu_layers_override: int | None = None,
+    port: int = 8766,
 ) -> FastAPI:
     gpu = detect_gpu_info()
     profile = get_active_profile(profile_name)
@@ -720,10 +894,12 @@ def build_runtime_app(
                     llm_profile=llm_id,
                     gpu_layers=gpu_layers,
                     llama_backend=eff_llama_backend,
+                    gpu_name=gpu.name,
                 )
                 vram = query_vram_mb()
                 print(
-                    f"[live-server] Ready! VRAM: {vram.get('vram_used_mb')} / {vram.get('vram_total_mb')} MiB",
+                    f"[live-server] Ready! Dashboard: http://127.0.0.1:{port} | "
+                    f"VRAM: {vram.get('vram_used_mb')} / {vram.get('vram_total_mb')} MiB",
                     flush=True,
                 )
                 try:
@@ -732,6 +908,8 @@ def build_runtime_app(
                     app.state.asr_engine = None
                     app.state.llm_client = None
         finally:
+            app.state.job_manager.shutdown()
+
             def _locked_unload() -> None:
                 with app.state.gpu_thread_lock:
                     engine.unload()
@@ -747,6 +925,7 @@ def build_runtime_app(
             llm_profile=llm_id,
             gpu_layers=0 if not gpu.available else (gpu_layers_override if gpu_layers_override is not None else 99),
             llama_backend=eff_llama_backend,
+            gpu_name=gpu.name,
         ),
         lifespan=lifespan,
     )
@@ -774,6 +953,7 @@ def main() -> int:
         llm_override=args.llm,
         ctx_size=args.ctx_size,
         gpu_layers_override=args.gpu_layers,
+        port=args.port,
     )
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
     if hasattr(signal, "SIGBREAK"):

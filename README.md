@@ -14,7 +14,7 @@
 [![GPU: GTX & RTX](https://img.shields.io/badge/GPU-GTX%20Vulkan%20%7C%20RTX%20CUDA-76B900?logo=nvidia&logoColor=white)](#gpu-hardware-tiers-gtx-vs-rtx)
 [![Privacy: 100% Local](https://img.shields.io/badge/Privacy-100%25%20Local-16a34a)](#features)
 
-[Features](#features) • [GPU Tiers](#gpu-hardware-tiers-gtx-vs-rtx) • [Quick Start](#quick-start-windows-10--11) • [Architecture](#architecture) • [Troubleshooting](#troubleshooting)
+[Features](#features) • [GPU Tiers](#gpu-hardware-tiers-gtx-vs-rtx) • [Quick Start](#quick-start-windows-10--11) • [Web Console](#3-local-web-console-http1270018766) • [Architecture](#architecture) • [Contributing](#contributing)
 
 <br />
 
@@ -54,15 +54,16 @@
 
 ## Quick Start (Windows 10 / 11)
 
-### 1. One-Command Setup (Auto-Detects Your GPU & Downloads Models)
+### 1. 1-Click Setup (Auto-Detects Your GPU & Downloads Models)
 
-Open PowerShell inside this repository and run:
+- **1-Click (Recommended):** Double-click **`Install.bat`** inside the repository folder, pick **Full Install** or **Live-Only Install**, and follow the GPU profile prompt.
+- **PowerShell CLI (Optional):**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
 
-Optional flags:
+Optional flags (also accepted by `Install.bat`, e.g. `Install.bat -Profile gtx-low -LiveOnly`):
 - Force a specific tier: `.\setup.ps1 -Profile gtx-low` (or `gtx-8gb`, `rtx-mid`, `rtx-high`)
 - Live-only install (smaller download, skips offline 14B/large ASR models): `.\setup.ps1 -LiveOnly`
 - Preview what will be downloaded without downloading anything:
@@ -84,7 +85,17 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 
 ---
 
-### 3. Offline Video & Subtitle Translation
+### 3. Local Web Console (`http://127.0.0.1:8766`)
+
+Whenever **`Live-Sub.bat`** is running, open **[http://127.0.0.1:8766](http://127.0.0.1:8766)** in your browser for a lightweight, zero-cloud local dashboard:
+
+- **Live GPU & VRAM Telemetry:** Real-time GPU model, active hardware profile (`GTX Vulkan` / `RTX CUDA` / `CPU`), VRAM usage bar, loaded ASR/LLM models, GPU offload layers, and uptime.
+- **Active Browser Sessions:** Monitor connected extension tabs, language pairs, cue counts, and last translation latency (`ms`), plus an expandable **Quick LLM Test** box.
+- **Drag-and-Drop Offline Translation:** Drop any video (`.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.ts`, `.webm`) or subtitle (`.srt`, `.vtt`, `.ass`, `.ssa`) file, pick any of the 11 target languages (with optional **Fast mode**, **Bilingual `.bilingual.srt`**, or **Soft-sub `.mkv`**), watch live pipeline logs, cancel running jobs, and download finished `.srt` / `audit_report.json` outputs directly.
+
+---
+
+### 4. Offline Video & Subtitle Translation (Desktop & CLI)
 
 - **Interactive file picker:** Double-click **`Translate-Sub.bat`** (supports `.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.ts`, `.webm`, `.srt`, `.vtt`, `.ass`, `.ssa`).
 - **Drag & drop:** Drag any video or subtitle file directly onto **`Translate-Sub.bat`**.
@@ -155,14 +166,19 @@ SubLoom/
 │   ├── live_vad.py         # Streaming Silero VAD speech segmenter
 │   ├── live_draft.py       # LocalAgreement draft caption stabilizer
 │   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH/EN -> 11 languages)
-│   └── live_server.py      # Loopback FastAPI + WebSocket server (127.0.0.1:8766)
+│   ├── offline_jobs.py     # Sequential background offline job queue & artifact downloads
+│   ├── live_server.py      # Loopback FastAPI + WebSocket server & Web UI (127.0.0.1:8766)
+│   └── web/                # Lightweight 100% local admin Web Console (HTML/CSS/JS)
 ├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension (+ icons/)
-├── docs/                   # Brand logo & preview screenshots for README
-├── tests/                  # Unit tests (pytest + Node.js AudioWorklet test)
+├── docs/                   # Brand logo, live UI preview & 1280x640 social preview
+├── .github/                # Windows CI workflow & structured Issue templates
+├── tests/                  # Unit tests (pytest + Node.js Extension tests)
+├── CONTRIBUTING.md         # Contributor guide & GTX/RTX safety guardrails
 ├── requirements.txt        # Core Python dependencies (used by setup.ps1)
 ├── requirements-rtx.txt    # Additional Qwen3-ASR dependencies for RTX profiles
-├── setup.ps1               # One-command GPU-aware installer
-├── Live-Sub.ps1 / .bat     # Live server launcher
+├── Install.bat             # 1-click Windows installer wrapper for setup.ps1
+├── setup.ps1               # GPU-aware installer (uv + Python 3.11 + PyTorch + models)
+├── Live-Sub.ps1 / .bat     # Live server & Web Console launcher
 └── Translate-Sub*.ps1/.bat # Offline pipeline launchers
 ```
 
@@ -189,6 +205,12 @@ Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check
 - **Port 8766 already in use:** Run `.\Live-Sub.ps1 -Port 8770` and update **Local server port** in the extension popup.
 - **GTX out-of-memory during Live mode:** Switch to `-Profile gtx-low`, pass a manual layer cap (`.\Live-Sub.ps1 -GpuLayers 20`), or let `live_server.py` auto-offload partial layers to system RAM (it automatically computes `gpu_layers` from live free VRAM).
 - **Audio stops playing in the tab when Live Subtitles starts:** Ensure you reloaded the unpacked `Extension/` folder; `offscreen.js` routes `sourceNode` back to `audioCtx.destination` so tab audio stays audible.
+
+---
+
+## Contributing
+
+Contributions, bug reports, and GTX/RTX benchmark reports are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, hardware safety rules, and verification commands.
 
 ---
 

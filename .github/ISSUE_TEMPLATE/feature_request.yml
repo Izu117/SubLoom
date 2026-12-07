@@ -1,0 +1,49 @@
+name: Feature Request
+description: Propose a new capability, language, hardware profile, or UX improvement for SubLoom.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        SubLoom is **100% local, privacy-first, SFW, and free of cloud API keys**. Please keep proposals aligned with local execution on consumer GTX/RTX GPUs.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - Live Browser Overlay / Extension
+        - Local Web Console (127.0.0.1:8766)
+        - Offline Video / Subtitle Pipeline
+        - GPU / Hardware Compatibility (GTX / RTX / AMD / CPU)
+        - Languages & Subtitle Formats
+        - Installer / Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow friction or missing capability are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working in SubLoom.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Project Alignment
+      options:
+        - label: This feature can run 100% locally without requiring external cloud APIs or telemetry.
+          required: true
+        - label: I checked existing issues and README to make sure this isn't already supported.
+          required: false

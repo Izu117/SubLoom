@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SubLoom — Local Control Console</title>
+  <link rel="icon" type="image/png" href="/ui/logo.png" />
+  <link rel="stylesheet" href="/ui/app.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="/ui/logo.png" alt="SubLoom logo" class="brand-logo" width="32" height="32" />
+        <div class="brand-copy">
+          <div class="brand-title-row">
+            <h1>SubLoom</h1>
+            <span class="badge-local">100% LOCAL</span>
+          </div>
+          <p class="brand-sub">GPU Telemetry, Live Sessions &amp; Offline Translation Console</p>
+        </div>
+      </div>
+
+      <div class="topbar-status" aria-live="polite">
+        <span id="profileChip" class="chip chip-neutral">Detecting profile…</span>
+        <span id="serverPill" class="status-pill is-starting">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="serverPillText">Connecting…</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="col-telemetry" aria-label="System and live session status">
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="2" />
+                <rect x="9" y="9" width="6" height="6" />
+                <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+              </svg>
+              <h2>GPU &amp; VRAM</h2>
+            </div>
+            <span id="backendBadge" class="chip chip-amber">—</span>
+          </div>
+
+          <div class="gpu-name" id="gpuName">Waiting for local server…</div>
+
+          <div class="vram-block">
+            <div class="vram-meta">
+              <span class="meta-label">VRAM Usage</span>
+              <span id="vramReadout" class="tabular vram-val">—</span>
+            </div>
+            <div class="meter-track" role="progressbar" aria-label="GPU VRAM usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="vramTrack">
+              <div id="vramFill" class="meter-fill" style="width: 0%"></div>
+            </div>
+            <div class="vram-sub tabular" id="vramFree">—</div>
+          </div>
+
+          <dl class="kv-grid">
+            <div class="kv-row">
+              <dt>Live ASR</dt>
+              <dd id="asrModel" class="tabular">—</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Live LLM</dt>
+              <dd id="llmModel" class="tabular truncate" title="">—</dd>
+            </div>
+            <div class="kv-row">
+              <dt>GPU Layers</dt>
+              <dd id="gpuLayers" class="tabular">—</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Uptime</dt>
+              <dd id="serverUptime" class="tabular">0s</dd>
+            </div>
+          </dl>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+                <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+                <circle cx="12" cy="12" r="2" />
+                <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+                <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+              </svg>
+              <h2>Live Browser Sessions</h2>
+            </div>
+            <span id="sessionCountBadge" class="chip chip-neutral tabular">0 active</span>
+          </div>
+
+          <div id="sessionsList" class="sessions-list">
+            <p class="empty-state">
+              No active browser tabs. Open any video in Chrome or Edge and click the <strong>SubLoom Live</strong> extension icon.
+            </p>
+          </div>
+        </article>
+
+        <details class="panel quick-test" id="quickTestPanel">
+          <summary class="panel-head summary-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m5 8 6 6" />
+                <path d="m4 14 6-6 2-3" />
+                <path d="M2 5h12" />
+                <path d="M7 2h1" />
+                <path d="m22 22-5-10-5 10" />
+                <path d="M14 18h6" />
+              </svg>
+              <h2>Quick LLM Test</h2>
+            </div>
+            <span class="chevron" aria-hidden="true">▾</span>
+          </summary>
+
+          <form id="quickTestForm" class="quick-form">
+            <div class="field-row">
+              <label class="field">
+                <span>Source</span>
+                <select id="qtSource">
+                  <option value="auto">Auto</option>
+                  <option value="ja">Japanese (JA)</option>
+                  <option value="ko">Korean (KO)</option>
+                  <option value="zh">Chinese (ZH)</option>
+                  <option value="en">English (EN)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Target</span>
+                <select id="qtTarget">
+                  <option value="en">English (EN)</option>
+                  <option value="vi">Vietnamese (VI)</option>
+                  <option value="es">Spanish (ES)</option>
+                  <option value="fr">French (FR)</option>
+                  <option value="de">German (DE)</option>
+                  <option value="pt">Portuguese (PT)</option>
+                  <option value="id">Indonesian (ID)</option>
+                  <option value="th">Thai (TH)</option>
+                  <option value="ja">Japanese (JA)</option>
+                  <option value="ko">Korean (KO)</option>
+                  <option value="zh">Chinese (ZH)</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">
+              <span>Sample line</span>
+              <input id="qtInput" type="text" placeholder="e.g. 雨の夜でも、東京の灯りは決して消えない。" maxlength="500" />
+            </label>
+            <div class="quick-actions">
+              <button type="submit" id="qtSubmitBtn" class="btn btn-secondary">Test Translation</button>
+              <span id="qtLatency" class="tabular muted-note"></span>
+            </div>
+            <div id="qtOutput" class="qt-output" hidden></div>
+          </form>
+        </details>
+      </section>
+
+      <section class="col-offline" aria-label="Offline video and subtitle translation">
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+              <h2>Offline File Translation</h2>
+            </div>
+            <span class="chip chip-neutral">11 Languages • 1-to-1 SRT</span>
+          </div>
+
+          <div id="vramNotice" class="inline-notice" hidden>
+            Active live browser session detected — offline jobs run sequentially in a separate process and share GPU VRAM.
+          </div>
+
+          <form id="offlineForm" class="offline-form">
+            <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a video or subtitle file here, or press Enter to choose a file">
+              <input
+                id="fileInput"
+                type="file"
+                accept=".mp4,.mkv,.mov,.avi,.wmv,.ts,.webm,.srt,.vtt,.ass,.ssa"
+                hidden
+              />
+              <div class="dropzone-inner" id="dropzonePrompt">
+                <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <path d="M12 18v-6" />
+                  <path d="m9 15 3-3 3 3" />
+                </svg>
+                <div class="drop-title">Drop a video or subtitle file here, or <span class="link-accent">browse</span></div>
+                <div class="drop-formats">Video: .mp4 .mkv .mov .avi .wmv .ts .webm &nbsp;|&nbsp; Subtitles: .srt .vtt .ass .ssa</div>
+              </div>
+
+              <div class="selected-file" id="selectedFileBox" hidden>
+                <div class="selected-meta">
+                  <span id="selectedFileName" class="selected-name"></span>
+                  <span id="selectedFileInfo" class="selected-info tabular"></span>
+                </div>
+                <button type="button" id="clearFileBtn" class="btn btn-ghost">Remove</button>
+              </div>
+            </div>
+
+            <div class="controls-grid">
+              <label class="field">
+                <span>Source language</span>
+                <select id="offSource">
+                  <option value="auto">Auto (JA / KO / ZH / EN)</option>
+                  <option value="ja">Japanese (JA)</option>
+                  <option value="ko">Korean (KO)</option>
+                  <option value="zh">Chinese (ZH)</option>
+                  <option value="en">English (EN)</option>
+                </select>
+              </label>
+
+              <label class="field">
+                <span>Translate to</span>
+                <select id="offTarget">
+                  <option value="en">English (EN)</option>
+                  <option value="vi">Vietnamese (VI)</option>
+                  <option value="es">Spanish (ES)</option>
+                  <option value="fr">French (FR)</option>
+                  <option value="de">German (DE)</option>
+                  <option value="pt">Portuguese (PT)</option>
+                  <option value="id">Indonesian (ID)</option>
+                  <option value="th">Thai (TH)</option>
+                  <option value="ja">Japanese (JA)</option>
+                  <option value="ko">Korean (KO)</option>
+                  <option value="zh">Chinese (ZH)</option>
+                </select>
+              </label>
+
+              <label class="field field-wide">
+                <span>Tone / style hint (optional)</span>
+                <input id="offPronouns" type="text" placeholder="e.g. casual anime dialogue, documentary narration, polite..." maxlength="200" />
+              </label>
+            </div>
+
+            <div class="options-row">
+              <label class="check-item" id="fastOptionWrap">
+                <input id="offFast" type="checkbox" />
+                <span>Fast mode (skip Demucs vocal isolation)</span>
+              </label>
+              <label class="check-item">
+                <input id="offBilingual" type="checkbox" />
+                <span>Also export bilingual <code>.bilingual.srt</code></span>
+              </label>
+              <label class="check-item" id="muxOptionWrap">
+                <input id="offMux" type="checkbox" />
+                <span>Mux soft-sub into <code>.mkv</code></span>
+              </label>
+            </div>
+
+            <div id="uploadProgressWrap" class="upload-progress" hidden>
+              <div class="vram-meta">
+                <span id="uploadProgressLabel">Uploading file to local server…</span>
+                <span id="uploadProgressPct" class="tabular">0%</span>
+              </div>
+              <div class="meter-track">
+                <div id="uploadProgressFill" class="meter-fill is-accent" style="width: 0%"></div>
+              </div>
+            </div>
+
+            <div class="form-footer">
+              <span id="formFeedback" class="feedback-msg" role="status"></span>
+              <button type="submit" id="startOfflineBtn" class="btn btn-primary" disabled>
+                Translate Offline
+              </button>
+            </div>
+          </form>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="8" y1="6" x2="21" y2="6" />
+                <line x1="8" y1="12" x2="21" y2="12" />
+                <line x1="8" y1="18" x2="21" y2="18" />
+                <line x1="3" y1="6" x2="3.01" y2="6" />
+                <line x1="3" y1="12" x2="3.01" y2="12" />
+                <line x1="3" y1="18" x2="3.01" y2="18" />
+              </svg>
+              <h2>Offline Jobs Queue</h2>
+            </div>
+            <span id="jobsCountBadge" class="chip chip-neutral tabular">0 jobs</span>
+          </div>
+
+          <div id="jobsList" class="jobs-list">
+            <p class="empty-state">
+              No offline translation jobs yet. Drop a video or subtitle file above to generate 1-to-1 aligned <code>.srt</code> outputs locally.
+            </p>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>SubLoom Loopback Console • Zero cloud calls, zero telemetry</span>
+      <span class="tabular" id="pollStamp">Polling 127.0.0.1</span>
+    </footer>
+  </div>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>

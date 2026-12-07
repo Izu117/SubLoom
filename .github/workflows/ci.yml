@@ -38,7 +38,7 @@ jobs:
           node tests/test_worklet.mjs
           node tests/test_extension_export.mjs
 
-      - name: Validate Extension JS & manifest
+      - name: Validate Extension & Web UI JS + manifest
         shell: pwsh
         run: |
           node --check Extension/srt_export.js
@@ -47,6 +47,7 @@ jobs:
           node --check Extension/pcm-worklet.js
           node --check Extension/content.js
           node --check Extension/popup.js
+          node --check Engine/web/app.js
           python -X utf8 -c "import json, pathlib; m = json.loads(pathlib.Path('Extension/manifest.json').read_text(encoding='utf-8')); assert m['manifest_version'] == 3; missing = [p for p in m['icons'].values() if not (pathlib.Path('Extension') / p).is_file()]; assert not missing, f'Missing icons: {missing}'"
 
       - name: Validate PowerShell scripts AST

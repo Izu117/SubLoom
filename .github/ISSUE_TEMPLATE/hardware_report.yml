@@ -1,0 +1,52 @@
+name: GPU Hardware Report
+description: Share tested GTX/RTX/CPU benchmark results or report a GPU compatibility edge case.
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help improve SubLoom's auto-detection table across GTX (Vulkan), RTX (CUDA), and CPU setups!
+
+  - type: input
+    id: gpu_model
+    attributes:
+      label: GPU Model & VRAM
+      placeholder: "e.g. NVIDIA GeForce GTX 1060 6GB / RTX 3060 12GB / RTX 5070 12GB"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile Tested
+      options:
+        - gtx-low
+        - gtx-8gb
+        - rtx-mid
+        - rtx-high
+        - CPU fallback
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall Result
+      options:
+        - Works smoothly (Live + Offline)
+        - Works with manual tweak (e.g. -GpuLayers or -Fast)
+        - OOM / Crashes / Driver error
+    validations:
+      required: true
+
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Observed VRAM, Latency & Notes
+      placeholder: |
+        - VRAM used: e.g. 5.1 / 6.0 GiB
+        - Live latency: e.g. ~480 ms (ASR 210 + LLM 270)
+        - Driver / CUDA / Vulkan notes:
+    validations:
+      required: true

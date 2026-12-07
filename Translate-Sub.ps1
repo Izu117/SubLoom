@@ -19,7 +19,7 @@ $Root = $PSScriptRoot
 $VenvPy = Join-Path $Root "Engine\venv\Scripts\python.exe"
 
 if (-not (Test-Path $VenvPy)) {
-    Write-Host "[ERROR] Virtual environment not found. Run setup.ps1 first!" -ForegroundColor Red
+    Write-Host "[ERROR] Virtual environment not found. Double-click Install.bat (or run setup.ps1) first!" -ForegroundColor Red
     exit 1
 }
 

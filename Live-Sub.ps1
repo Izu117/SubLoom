@@ -13,7 +13,7 @@ $Root = $PSScriptRoot
 $VenvPy = Join-Path $Root "Engine\venv\Scripts\python.exe"
 
 if (-not (Test-Path $VenvPy)) {
-    Write-Host "[ERROR] Virtual environment not found. Run setup.ps1 first!" -ForegroundColor Red
+    Write-Host "[ERROR] Virtual environment not found. Double-click Install.bat (or run setup.ps1) first!" -ForegroundColor Red
     exit 1
 }
 
@@ -23,7 +23,7 @@ if ($Llm) { $ArgsList += @("--llm", $Llm) }
 if ($GpuLayers -ge 0) { $ArgsList += @("--gpu-layers", "$GpuLayers") }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  SubLoom Live Server (127.0.0.1:$Port)" -ForegroundColor Cyan
+Write-Host "  SubLoom Live Server & Web UI (http://127.0.0.1:$Port)" -ForegroundColor Cyan
 Write-Host "  Profile: $Profile | Press Ctrl+C to stop" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 

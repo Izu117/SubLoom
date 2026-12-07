@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Troubleshooting Guide
+    url: https://github.com/Izu117/SubLoom#troubleshooting
+    about: Check common port, GTX/RTX VRAM, and tab audio fixes before opening an issue.
+  - name: GPU Hardware Tiers (GTX vs RTX)
+    url: https://github.com/Izu117/SubLoom#gpu-hardware-tiers-gtx-vs-rtx
+    about: Verify your GPU tier, Vulkan/CUDA backend, and expected VRAM usage.

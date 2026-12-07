@@ -1,0 +1,78 @@
+name: Bug Report
+description: Report a crash, translation error, setup issue, or live overlay bug in SubLoom.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include your GPU model and `Engine.config --check` output so we can reproduce GTX/RTX differences quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Area
+      options:
+        - Live Browser Overlay (Chrome / Edge Extension)
+        - Local Web Console (http://127.0.0.1:8766)
+        - Offline Video / Subtitle Pipeline (Translate-Sub.bat)
+        - 1-Click Installer / Setup (Install.bat / setup.ps1)
+        - Model / Binary Downloader (Engine/downloader.py)
+        - Translation Quality / Language Routing
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Hardware Profile
+      options:
+        - auto
+        - gtx-low (GTX 4-6 GB, Vulkan)
+        - gtx-8gb (GTX 8-11 GB, Vulkan)
+        - rtx-mid (RTX 8-12 GB, CUDA)
+        - rtx-high (RTX 16+ GB, CUDA)
+        - CPU fallback (No NVIDIA GPU)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU Model, VRAM & Windows Version
+      placeholder: "e.g. GTX 1660 Super 6 GB, Windows 11 24H2, Chrome 134"
+    validations:
+      required: true
+
+  - type: input
+    id: languages
+    attributes:
+      label: Language Pair (if applicable)
+      placeholder: "e.g. ja -> en, ko -> vi, en -> es"
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Tell us step-by-step how to trigger the issue.
+      placeholder: |
+        1. Run Live-Sub.bat
+        2. Open YouTube video in Chrome
+        3. Click Start live subtitles...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      placeholder: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Environment Check Output
+      description: Paste console logs or the output of `Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check`.
+      render: text
