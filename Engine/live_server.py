@@ -1,4 +1,4 @@
-"""Local loopback FastAPI + WebSocket server for real-time JA/KO/ZH -> EN/VI subtitles (GTX & RTX)."""
+"""Local loopback FastAPI + WebSocket server for real-time JA/KO/ZH/EN -> 11 global languages subtitles (GTX & RTX)."""
 
 from __future__ import annotations
 
@@ -312,6 +312,8 @@ def create_app(
             "llm_profile": info.llm_profile,
             "gpu_layers": info.gpu_layers,
             "active_sessions": app.state.active_sessions,
+            "supported_source_langs": list(VALID_SOURCE_LANGS),
+            "supported_target_langs": list(VALID_TARGET_LANGS),
             **query_vram_mb(),
         }
 
@@ -322,14 +324,16 @@ def create_app(
         client: JsonChatClient | None = app.state.llm_client
         if client is None:
             raise HTTPException(status_code=503, detail="LLM server not ready")
-        if req.source_lang not in VALID_SOURCE_LANGS:
+        norm_src = req.source_lang.strip().lower()
+        norm_tgt = req.target_lang.strip().lower()
+        if norm_src not in VALID_SOURCE_LANGS:
             raise HTTPException(status_code=400, detail=f"Unsupported source_lang: {req.source_lang}")
-        if req.target_lang not in VALID_TARGET_LANGS:
+        if norm_tgt not in VALID_TARGET_LANGS:
             raise HTTPException(status_code=400, detail=f"Unsupported target_lang: {req.target_lang}")
         if len(req.text) > 2000:
             raise HTTPException(status_code=400, detail="Input text exceeds 2000 character limit for live endpoint")
         translator = LiveTranslator(
-            client, source_lang=req.source_lang, target_lang=req.target_lang, pronouns=req.pronouns
+            client, source_lang=norm_src, target_lang=norm_tgt, pronouns=req.pronouns
         )
         try:
             return await _run_on_gpu(
@@ -379,6 +383,8 @@ def create_app(
                     "llm_profile": info.llm_profile,
                     "source_lang": translator.source_lang,
                     "target_lang": translator.target_lang,
+                    "supported_source_langs": list(VALID_SOURCE_LANGS),
+                    "supported_target_langs": list(VALID_TARGET_LANGS),
                     "drafts": drafts_enabled,
                 }
             )
@@ -577,12 +583,16 @@ def create_app(
                     src_val = ctrl.get("source_lang")
                     tgt_val = ctrl.get("target_lang")
                     pron_val = ctrl.get("pronouns")
-                    if src_val is not None and (not isinstance(src_val, str) or src_val not in VALID_SOURCE_LANGS):
-                        await _send_safe({"type": "error", "message": f"Unsupported source_lang: {src_val}"})
-                        continue
-                    if tgt_val is not None and (not isinstance(tgt_val, str) or tgt_val not in VALID_TARGET_LANGS):
-                        await _send_safe({"type": "error", "message": f"Unsupported target_lang: {tgt_val}"})
-                        continue
+                    if src_val is not None:
+                        if not isinstance(src_val, str) or src_val.strip().lower() not in VALID_SOURCE_LANGS:
+                            await _send_safe({"type": "error", "message": f"Unsupported source_lang: {src_val}"})
+                            continue
+                        src_val = src_val.strip().lower()
+                    if tgt_val is not None:
+                        if not isinstance(tgt_val, str) or tgt_val.strip().lower() not in VALID_TARGET_LANGS:
+                            await _send_safe({"type": "error", "message": f"Unsupported target_lang: {tgt_val}"})
+                            continue
+                        tgt_val = tgt_val.strip().lower()
                     if pron_val is not None and not isinstance(pron_val, str):
                         await _send_safe({"type": "error", "message": "pronouns must be a string"})
                         continue

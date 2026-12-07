@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 
 $dialog = New-Object System.Windows.Forms.OpenFileDialog
-$dialog.Title = "Select a video or subtitle file to translate (JA / KO / ZH / EN -> EN / VI)"
+$dialog.Title = "Select a video or subtitle file to translate (JA / KO / ZH / EN -> 11 Languages)"
 $dialog.Filter = "Video & Subtitles|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.ts;*.webm;*.srt;*.vtt;*.ass;*.ssa|Video Files|*.mp4;*.mkv;*.mov;*.avi;*.wmv;*.ts;*.webm|Subtitle Files|*.srt;*.vtt;*.ass;*.ssa|All Files|*.*"
 $videosDir = [Environment]::GetFolderPath("MyVideos")
 if ($videosDir -and (Test-Path $videosDir)) {
@@ -39,10 +39,41 @@ $srcLang = switch ($srcPick.Trim()) {
 
 Write-Host ""
 Write-Host "Target language:"
-Write-Host "  [1] English (en) [default]"
-Write-Host "  [2] Vietnamese (vi)"
-$tgtPick = Read-Host "Choose 1-2 [1]"
-$tgtLang = if ($tgtPick.Trim() -eq "2") { "vi" } else { "en" }
+Write-Host "  [1]  English (en) [default]"
+Write-Host "  [2]  Vietnamese (vi)"
+Write-Host "  [3]  Spanish (es)"
+Write-Host "  [4]  French (fr)"
+Write-Host "  [5]  German (de)"
+Write-Host "  [6]  Portuguese (pt)"
+Write-Host "  [7]  Indonesian (id)"
+Write-Host "  [8]  Thai (th)"
+Write-Host "  [9]  Japanese (ja)"
+Write-Host "  [10] Korean (ko)"
+Write-Host "  [11] Chinese (zh)"
+$tgtPick = Read-Host "Choose 1-11 or code (en/vi/es/fr/de/pt/id/th/ja/ko/zh) [1]"
+$tgtLang = switch ($tgtPick.Trim().ToLowerInvariant()) {
+    "2"  { "vi" }
+    "vi" { "vi" }
+    "3"  { "es" }
+    "es" { "es" }
+    "4"  { "fr" }
+    "fr" { "fr" }
+    "5"  { "de" }
+    "de" { "de" }
+    "6"  { "pt" }
+    "pt" { "pt" }
+    "7"  { "id" }
+    "id" { "id" }
+    "8"  { "th" }
+    "th" { "th" }
+    "9"  { "ja" }
+    "ja" { "ja" }
+    "10" { "ko" }
+    "ko" { "ko" }
+    "11" { "zh" }
+    "zh" { "zh" }
+    default { "en" }
+}
 
 $fastMode = $false
 if (-not $isSub) {

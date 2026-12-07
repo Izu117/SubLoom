@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 from typing import Any
 
 import pytest
@@ -26,7 +27,16 @@ from Engine.srt_utils import (
     wrap_vietnamese_cue,
     write_srt,
 )
-from Engine.translate import _apply_glossary_leakthrough, load_translation_rules, translate_segments
+from Engine.translate import (
+    TARGET_LANGS,
+    TARGET_LANG_ISO639_2,
+    TARGET_LANG_NAMES,
+    _apply_glossary_leakthrough,
+    _needs_repair,
+    check_target_script_residue,
+    load_translation_rules,
+    translate_segments,
+)
 
 
 def test_srt_vtt_ass_parsing_whitespace_and_vector_drawings(tmp_path: Path) -> None:
@@ -282,3 +292,204 @@ def test_asr_guards_and_srt_cleanup_and_wrapping() -> None:
     assert aligned_parts[0][1] <= aligned_parts[1][0] + 1e-6
     assert aligned_parts[0][2].endswith("。")
     assert aligned_parts[1][2].startswith("みんなで")
+
+
+def test_all_global_target_languages_prompts_metadata_and_surface_sync() -> None:
+    expected = ("en", "vi", "es", "fr", "de", "pt", "id", "th", "ja", "ko", "zh")
+    assert TARGET_LANGS == expected
+
+    for tgt in expected:
+        prompt, rules = load_translation_rules(source_lang="auto", target_lang=tgt, pronouns="polite")
+        assert rules["target_lang"] == tgt
+        assert "polite" in rules["pronoun_rule"]
+        if tgt == "vi":
+            assert "tiếng Việt" in prompt
+        else:
+            assert TARGET_LANG_NAMES[tgt] in prompt
+        iso3 = TARGET_LANG_ISO639_2[tgt]
+        assert len(iso3) == 3 and iso3.isalpha()
+
+    with pytest.raises(ValueError, match="Unsupported target_lang"):
+        load_translation_rules(source_lang="ja", target_lang="xx")
+
+    # Ensure Extension/popup.html and Translate-Sub.ps1 expose the exact same 11 target languages
+    repo_root = Path(__file__).resolve().parents[1]
+    popup_html = (repo_root / "Extension" / "popup.html").read_text(encoding="utf-8")
+    select_match = re.search(r'<select id="targetLangSelect">(.*?)</select>', popup_html, re.S)
+    assert select_match is not None
+    popup_langs = tuple(re.findall(r'<option value="([^"]+)">', select_match.group(1)))
+    assert popup_langs == expected
+
+    ps1_text = (repo_root / "Translate-Sub.ps1").read_text(encoding="utf-8")
+    vs_match = re.search(r'\[ValidateSet\(([^)]+)\)\]\s*\[string\]\$TargetLang', ps1_text)
+    assert vs_match is not None
+    ps1_langs = tuple(re.findall(r'"([^"]+)"', vs_match.group(1)))
+    assert ps1_langs == expected
+
+
+def test_target_aware_script_residue_guards() -> None:
+    # Latin / Thai non-CJK targets reject CJK & Hangul residue, accept native outputs
+    native_samples = {
+        "en": "Good morning, everyone!",
+        "vi": "Chào buổi sáng mọi người!",
+        "es": "¡Buenos días a todos!",
+        "fr": "Bonjour tout le monde !",
+        "de": "Guten Morgen zusammen!",
+        "pt": "Bom dia a todos!",
+        "id": "Selamat pagi semuanya!",
+        "th": "สวัสดีตอนเช้าทุกคน",
+    }
+    for tgt, ok_text in native_samples.items():
+        assert check_target_script_residue(ok_text, tgt, source_lang="ja") is None
+        assert check_target_script_residue("おはようございます", tgt, source_lang="ja") == "cjk_residue"
+        assert check_target_script_residue("안녕하세요", tgt, source_lang="ko") == "korean_residue"
+
+    # Thai target catches untranslated English leak while allowing Thai + acronym
+    assert check_target_script_residue("This is a test for the system", "th", source_lang="en") == "english_leak"
+    assert check_target_script_residue("ใช้ AI ทดสอบวันนี้", "th", source_lang="en") is None
+
+    # Japanese target allows Kanji+Kana and short Kanji, rejects Hangul, Chinese-only sentences, and English leaks
+    assert check_target_script_residue("おはようございます", "ja", source_lang="en") is None
+    assert check_target_script_residue("大丈夫", "ja", source_lang="zh") is None
+    assert check_target_script_residue("안녕하세요", "ja", source_lang="ko") == "korean_residue"
+    assert check_target_script_residue("这是一段很长的中文句子测试", "ja", source_lang="zh") == "chinese_residue"
+    assert check_target_script_residue("The weather is very nice today", "ja", source_lang="en") == "english_leak"
+
+    # Korean target allows Hangul, rejects Kana/Han and English leaks
+    assert check_target_script_residue("안녕하세요, 오늘 날씨가 정말 좋네요", "ko", source_lang="ja") is None
+    assert check_target_script_residue("おはようございます", "ko", source_lang="ja") == "cjk_residue"
+    assert check_target_script_residue("今天天气真好", "ko", source_lang="zh") == "cjk_residue"
+    assert check_target_script_residue("The weather is very nice today", "ko", source_lang="en") == "english_leak"
+
+    # Simplified Chinese target allows Han, rejects Kana, Hangul, and English leaks
+    assert check_target_script_residue("今天天气真好", "zh", source_lang="ja") is None
+    assert check_target_script_residue("おはようございます", "zh", source_lang="ja") == "japanese_residue"
+    assert check_target_script_residue("안녕하세요", "zh", source_lang="ko") == "korean_residue"
+    assert check_target_script_residue("The weather is very nice today", "zh", source_lang="en") == "english_leak"
+
+    # English -> Spanish catches verbatim untranslated English echo
+    assert (
+        _needs_repair(
+            "The weather is really nice today.",
+            "The weather is really nice today.",
+            [],
+            source_lang="en",
+            target_lang="es",
+        )
+        == "untranslated_source_echo"
+    )
+    assert (
+        _needs_repair(
+            "The weather is really nice today.",
+            "El clima está muy bonito hoy.",
+            [],
+            source_lang="en",
+            target_lang="es",
+        )
+        is None
+    )
+
+
+def test_translate_segments_global_targets_es_ja_and_passthrough() -> None:
+    # 1) JA -> ES with auto-glossary
+    segments_ja = [
+        {"id": 1, "start": 0.0, "end": 2.0, "src": "健太、おはよう！"},
+        {"id": 2, "start": 2.0, "end": 4.0, "src": "今日は学校へ行こう。"},
+    ]
+    client_es = _FakeTranslateClient(
+        [
+            {"theme": "Episodio escolar", "terms": [{"src": "健太", "tgt": "Kenta"}]},
+            {
+                "translations": [
+                    {"id": 1, "text": "¡Buenos días, Kenta!"},
+                    {"id": 2, "text": "Vamos a la escuela hoy."},
+                ]
+            },
+        ]
+    )
+    sys_es, rules_es = load_translation_rules(source_lang="ja", target_lang="es")
+    out_es, audit_es = translate_segments(
+        segments_ja, client_es, system_prompt=sys_es, rules=rules_es, batch_size=4, auto_glossary=True
+    )
+    assert [row["text"] for row in out_es] == ["¡Buenos días, Kenta!", "Vamos a la escuela hoy."]
+    assert audit_es["repairs"] == []
+    assert audit_es["flagged"] == []
+
+    # 2) EN -> JA must NOT falsely trigger cjk_residue repair on valid Japanese output
+    segments_en = [{"id": 1, "start": 0.0, "end": 2.0, "src": "Good morning, Kenta!"}]
+    client_ja = _FakeTranslateClient([{"translations": [{"id": 1, "text": "おはよう、健太！"}]}])
+    sys_ja, rules_ja = load_translation_rules(source_lang="en", target_lang="ja")
+    out_ja, audit_ja = translate_segments(
+        segments_en, client_ja, system_prompt=sys_ja, rules=rules_ja, batch_size=4, auto_glossary=False
+    )
+    assert out_ja[0]["text"] == "おはよう、健太！"
+    assert audit_ja["repairs"] == []
+    assert audit_ja["flagged"] == []
+
+    # 3) JA -> JA same-language passthrough skips LLM completely
+    sys_same, rules_same = load_translation_rules(source_lang="ja", target_lang="ja")
+    out_same, audit_same = translate_segments(
+        segments_ja, None, system_prompt=sys_same, rules=rules_same, batch_size=4, auto_glossary=False
+    )
+    assert [row["text"] for row in out_same] == ["健太、おはよう！", "今日は学校へ行こう。"]
+    assert audit_same["target_lang"] == "ja"
+
+
+def test_pipeline_mux_uses_iso639_2_for_global_target_lang(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import Engine.pipeline as pipe
+
+    video_in = tmp_path / "demo.mp4"
+    video_in.write_bytes(b"fake-mp4")
+    cache_run = tmp_path / "Cache" / "mux_es_test"
+    cache_run.mkdir(parents=True)
+    write_srt(cache_run / "src.srt", [Cue(1, 0.0, 2.0, "こんにちは")])
+    (cache_run / "segments.json").write_text(
+        '[{"id":1,"start":0.0,"end":2.0,"src":"こんにちは"}]',
+        encoding="utf-8",
+    )
+
+    mux_langs: list[str] = []
+
+    def _fake_mux(_ffmpeg: Any, _vid: Any, _srt: Any, _out: Any, *, lang: str = "vie") -> None:
+        mux_langs.append(lang)
+
+    def _fake_translate_stage(
+        segments_path: Path,
+        out_srt: Path,
+        audit_out: Path,
+        **_kwargs: Any,
+    ) -> dict[str, Any]:
+        write_srt(out_srt, [Cue(1, 0.0, 2.0, "Hola")])
+        audit_out.write_text('{"total_cues": 1}\n', encoding="utf-8")
+        return {"total_cues": 1}
+
+    monkeypatch.setattr(pipe, "CACHE_DIR", tmp_path / "Cache")
+    monkeypatch.setattr(pipe, "OUTPUT_DIR", tmp_path / "Output")
+    monkeypatch.setattr(pipe, "run_translate_stage", _fake_translate_stage)
+    monkeypatch.setattr(pipe, "mux_softsub", _fake_mux)
+
+    ns = argparse.Namespace(
+        input=video_in,
+        run="mux_es_test",
+        profile="gtx-low",
+        source_lang="ja",
+        target_lang="es",
+        asr=None,
+        llm=None,
+        start=None,
+        duration=None,
+        no_demucs=True,
+        from_stage="translate",
+        glossary=None,
+        pronouns=None,
+        batch_size=8,
+        gpu_layers=99,
+        no_align=True,
+        no_auto_glossary=True,
+        no_wrap=True,
+        mux=True,
+    )
+    assert pipe.run_pipeline(ns) == 0
+    assert mux_langs == ["spa"]

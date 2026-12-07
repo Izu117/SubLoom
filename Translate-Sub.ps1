@@ -4,7 +4,7 @@ param(
     [string]$FilePath,
     [ValidateSet("auto", "ja", "ko", "zh", "en")]
     [string]$SourceLang = "auto",
-    [ValidateSet("en", "vi")]
+    [ValidateSet("en", "vi", "es", "fr", "de", "pt", "id", "th", "ja", "ko", "zh")]
     [string]$TargetLang = "en",
     [ValidateSet("auto", "gtx-low", "gtx-8gb", "rtx-mid", "rtx-high")]
     [string]$Profile = "auto",

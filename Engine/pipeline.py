@@ -1,4 +1,4 @@
-"""CLI orchestrator for 100% local JA/KO/ZH -> EN/VI subtitle pipeline with GPU process isolation."""
+"""CLI orchestrator for 100% local JA/KO/ZH/EN -> 11 global languages subtitle pipeline with GPU process isolation."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 from Engine.asr import ASR_BACKENDS, SOURCE_LANGS
 from Engine.config import CACHE_DIR, FFMPEG, OUTPUT_DIR, configure_env, get_active_profile, resolve_llm_path
 from Engine.srt_utils import format_timestamp, mux_softsub, read_srt, read_subtitle_file, write_srt
-from Engine.translate import TARGET_LANGS, run_translate_stage, segments_from_subtitle
+from Engine.translate import TARGET_LANGS, TARGET_LANG_ISO639_2, run_translate_stage, segments_from_subtitle
 
 STAGES = ("audio", "asr", "translate", "mux")
 SUBTITLE_EXTENSIONS = {".srt", ".vtt", ".ass", ".ssa"}
@@ -272,7 +272,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     if alignment_ok and args.mux:
         t0 = time.monotonic()
         out_mkv = out_dir / f"{stem}.{target_lang}.mkv"
-        mux_softsub(FFMPEG, input_path, out_tgt, out_mkv, lang="vie" if target_lang == "vi" else "eng")
+        mux_softsub(FFMPEG, input_path, out_tgt, out_mkv, lang=TARGET_LANG_ISO639_2.get(target_lang, "eng"))
         timings["mux_sec"] = round(time.monotonic() - t0, 2)
 
     timings["total_sec"] = round(time.monotonic() - t_total, 2)
@@ -313,7 +313,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="SubLoom: 100% Local JA/KO/ZH/EN -> EN/VI Pipeline (GTX & RTX)")
+    parser = argparse.ArgumentParser(
+        description="SubLoom: 100% Local JA/KO/ZH/EN -> 11 Global Languages Pipeline (GTX & RTX)"
+    )
     parser.add_argument("--input", required=True, type=Path, help="Video or subtitle file (.srt/.vtt/.ass/.ssa)")
     parser.add_argument("--run", default=None)
     parser.add_argument("--profile", default="auto", help="auto | gtx-low | gtx-8gb | rtx-mid | rtx-high")

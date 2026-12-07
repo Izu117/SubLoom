@@ -12,7 +12,7 @@ import pytest
 
 from Engine.live_draft import HypothesisBuffer
 from Engine.live_server import ServerRuntimeInfo, compute_safe_gpu_layers, create_app
-from Engine.live_translator import LiveTranslator
+from Engine.live_translator import LiveTranslator, VALID_TARGET_LANGS, normalize_routing
 from Engine.live_vad import StreamingSpeechSegmenter
 
 
@@ -222,3 +222,118 @@ def test_live_server_health_rest_and_ws_protocol() -> None:
             assert rst["state"] == "reset_ok"
 
     assert unloaded["called"] is True
+
+
+def test_live_translator_global_targets_script_guards_and_passthrough() -> None:
+    expected_targets = ("en", "vi", "es", "fr", "de", "pt", "id", "th", "ja", "ko", "zh")
+    assert VALID_TARGET_LANGS == expected_targets
+    assert normalize_routing(mode="ja-es") == ("ja", "es")
+    assert normalize_routing(source_lang="en", target_lang="th") == ("en", "th")
+    assert normalize_routing(source_lang="ja", target_lang="unknown") == ("ja", "en")
+
+    translations = {
+        ("ja", "es"): "¡Buenos días!",
+        ("ja", "fr"): "Bonjour !",
+        ("ja", "de"): "Guten Morgen!",
+        ("ja", "pt"): "Bom dia!",
+        ("ja", "id"): "Selamat pagi!",
+        ("ja", "th"): "สวัสดีตอนเช้า",
+        ("en", "ja"): "おはようございます",
+        ("ja", "ko"): "좋은 아침이에요",
+        ("ja", "zh"): "早上好",
+    }
+
+    def _reply(payload: dict[str, Any]) -> dict[str, str]:
+        return {"text": translations.get((payload.get("source_lang", ""), payload.get("target_lang", "")), "OK")}
+
+    llm = _MockLiveLLM(_reply)
+    tr = LiveTranslator(llm, source_lang="ja", target_lang="es")
+
+    for (src, tgt), expected_text in translations.items():
+        sample = "Good morning" if src == "en" else "おはようございます"
+        res = tr.translate(sample, lang=src, source_lang_override=src, target_lang_override=tgt)
+        assert res["lang"] == src
+        assert res["target_lang"] == tgt
+        assert res["text"] == expected_text
+
+    # Same-language passthrough works for JA/KO/ZH/EN with 0 LLM calls
+    calls_before = len(llm.calls)
+    for lang_code, sample in (("ja", "こんにちは"), ("ko", "안녕하세요"), ("zh", "你好世界")):
+        res = tr.translate(sample, lang=lang_code, source_lang_override=lang_code, target_lang_override=lang_code)
+        assert res["text"] == sample
+        assert res["llm_ms"] == 0
+    assert len(llm.calls) == calls_before
+
+    # JA -> ZH: leftover Japanese Kana triggers 1 retry, then accepts clean Simplified Chinese
+    attempts = iter([{"text": "おはようございます"}, {"text": "早上好"}])
+    llm_retry = _MockLiveLLM(lambda _p: next(attempts))
+    tr_zh = LiveTranslator(llm_retry, source_lang="ja", target_lang="zh")
+    r_zh = tr_zh.translate("おはようございます", lang="ja")
+    assert r_zh["text"] == "早上好"
+    assert len(llm_retry.calls) == 2
+
+    # JA -> KO: persistent Kana residue is dropped after retry
+    llm_bad_ko = _MockLiveLLM(lambda _p: {"text": "まだ日本語です"})
+    tr_ko = LiveTranslator(llm_bad_ko, source_lang="ja", target_lang="ko")
+    r_ko = tr_ko.translate("テストです", lang="ja")
+    assert r_ko["text"] == ""
+    assert len(llm_bad_ko.calls) == 2
+
+
+def test_live_server_supports_all_global_target_langs() -> None:
+    expected_targets = ["en", "vi", "es", "fr", "de", "pt", "id", "th", "ja", "ko", "zh"]
+    replies = {
+        "es": "Muchas gracias",
+        "ja": "おはようございます",
+        "th": "ขอบคุณมากครับ",
+        "zh": "非常感谢",
+    }
+    llm = _MockLiveLLM(lambda p: {"text": replies.get(p.get("target_lang", ""), "Translated")})
+    app = create_app(asr_engine=_MockAsr(), llm_client=llm)
+
+    with TestClient(app) as client:
+        h = client.get("/health").json()
+        assert h["supported_target_langs"] == expected_targets
+
+        for tgt, expected_text in (("es", "Muchas gracias"), ("TH", "ขอบคุณมากครับ"), ("zh", "非常感谢")):
+            r = client.post(
+                "/api/translate-text",
+                json={"text": "ありがとうございます", "source_lang": "ja", "target_lang": tgt},
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["target_lang"] == tgt.lower()
+            assert body["text"] == expected_text
+
+        r_en_ja = client.post(
+            "/api/translate-text",
+            json={"text": "Good morning", "source_lang": "en", "target_lang": "ja"},
+        )
+        assert r_en_ja.status_code == 200
+        assert r_en_ja.json()["text"] == "おはようございます"
+
+        r_bad = client.post(
+            "/api/translate-text",
+            json={"text": "ありがとうございます", "source_lang": "ja", "target_lang": "xx"},
+        )
+        assert r_bad.status_code == 400
+
+        with client.websocket_connect("/ws/live") as ws:
+            ready = ws.receive_json()
+            assert ready["supported_target_langs"] == expected_targets
+
+            ws.send_json({"type": "config", "source_lang": "ja", "target_lang": "es"})
+            ack = ws.receive_json()
+            assert ack["state"] == "configured"
+            assert ack["target_lang"] == "es"
+
+            ws.send_json({"type": "cc", "text": "ありがとうございます", "lang": "ja"})
+            sub = ws.receive_json()
+            assert sub["type"] == "subtitle"
+            assert sub["target_lang"] == "es"
+            assert sub["text"] == "Muchas gracias"
+
+            ws.send_json({"type": "config", "target_lang": "xx"})
+            err = ws.receive_json()
+            assert err["type"] == "error"
+            assert "Unsupported target_lang" in err["message"]

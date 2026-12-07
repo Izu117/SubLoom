@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "116",
-  "name": "SubLoom Live (JA/KO/ZH/EN -> EN/VI)",
+  "name": "SubLoom Live (11 Languages)",
   "version": "1.1.0",
-  "description": "100% local real-time Japanese, Korean, Chinese & English to English/Vietnamese live subtitle overlay for Chrome and Edge (GTX & RTX).",
+  "description": "100% local real-time Japanese, Korean, Chinese & English to 11 global languages live subtitle overlay for Chrome and Edge (GTX & RTX).",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

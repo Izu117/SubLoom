@@ -4,7 +4,7 @@
 
 # SubLoom
 
-**100% Local AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → EN / VI)**
+**100% Local AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → 11 Global Languages)**
 *Tuned automatically for both NVIDIA GTX (Vulkan) and NVIDIA RTX (CUDA) GPUs*
 
 [![CI](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml)
@@ -28,7 +28,7 @@
 
 ## Features
 
-- **4 Source Languages → 2 Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), English (`en`), or `auto` detection → **English (`en`)** or **Vietnamese (`vi`)**.
+- **4 Source Languages → 11 Global Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), English (`en`), or `auto` detection → **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **French (`fr`)**, **German (`de`)**, **Portuguese (`pt`)**, **Indonesian (`id`)**, **Thai (`th`)**, **Japanese (`ja`)**, **Korean (`ko`)**, and **Chinese (`zh`)**.
 - **Two Modes in One Repo:**
   1. **Real-Time Browser Overlay (`Extension/` + `Live-Sub.bat`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, and fullscreen-safe Top-Layer Popover rendering.
   2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
@@ -79,7 +79,7 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 1. Double-click **`Live-Sub.bat`** (or run `.\Live-Sub.ps1 -Port 8766`). Wait until `[live-server] Ready!` appears.
 2. Open **`chrome://extensions`** (Chrome) or **`edge://extensions`** (Edge).
 3. Turn on **Developer mode** → click **Load unpacked** → select the **`Extension`** folder inside this repository.
-4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **SubLoom Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`English / Vietnamese`), and click **Start live subtitles on this tab**.
+4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **SubLoom Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`EN / VI / ES / FR / DE / PT / ID / TH / JA / KO / ZH`), and click **Start live subtitles on this tab**.
 
 ---
 
@@ -90,23 +90,24 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 - **CLI examples:**
 
 ```powershell
-# Translate a Japanese video to English
+# Translate a Japanese video to English (or any of the 11 target languages: en/vi/es/fr/de/pt/id/th/ja/ko/zh)
 .\Translate-Sub.ps1 -FilePath "C:\Videos\episode01.mkv" -SourceLang ja -TargetLang en
 
-# Translate a Korean drama to Vietnamese (skip Demucs vocal separation for speed)
-.\Translate-Sub.ps1 -FilePath "C:\Videos\kdrama.mp4" -SourceLang ko -TargetLang vi -Fast
+# Translate a Korean drama to Spanish (skip Demucs vocal separation for speed)
+.\Translate-Sub.ps1 -FilePath "C:\Videos\kdrama.mp4" -SourceLang ko -TargetLang es -Fast
 
-# Translate an existing Chinese .srt/.ass/.vtt file to English
-.\Translate-Sub.ps1 -FilePath "C:\Videos\movie.zh.ass" -SourceLang zh -TargetLang en
+# Translate an existing Chinese .srt/.ass/.vtt file to French
+.\Translate-Sub.ps1 -FilePath "C:\Videos\movie.zh.ass" -SourceLang zh -TargetLang fr
 
-# Translate an English lecture/video to Vietnamese
+# Translate an English lecture/video to Vietnamese or Japanese
 .\Translate-Sub.ps1 -FilePath "C:\Videos\talk.mp4" -SourceLang en -TargetLang vi
+.\Translate-Sub.ps1 -FilePath "C:\Videos\talk.mp4" -SourceLang en -TargetLang ja
 
 # Override hardware profile manually
-.\Translate-Sub.ps1 -FilePath "C:\Videos\clip.mp4" -Profile gtx-low -TargetLang vi
+.\Translate-Sub.ps1 -FilePath "C:\Videos\clip.mp4" -Profile gtx-low -TargetLang th
 ```
 
-Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.en.srt` or `*.vi.srt`, and `audit_report.json`).
+Outputs are saved in `Output_Subtitles/<run_name>/` (`*.src.srt`, `*.<target_lang>.srt`, and `audit_report.json`).
 
 ---
 
@@ -152,7 +153,7 @@ SubLoom/
 │   ├── pipeline.py         # End-to-end offline orchestrator with caching & audit
 │   ├── live_vad.py         # Streaming Silero VAD speech segmenter
 │   ├── live_draft.py       # LocalAgreement draft caption stabilizer
-│   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH/EN -> EN/VI)
+│   ├── live_translator.py  # Low-latency rolling-context translator (JA/KO/ZH/EN -> 11 languages)
 │   └── live_server.py      # Loopback FastAPI + WebSocket server (127.0.0.1:8766)
 ├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension (+ icons/)
 ├── docs/                   # Brand logo & preview screenshots for README

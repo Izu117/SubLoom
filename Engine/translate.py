@@ -1,4 +1,4 @@
-"""Stage 3: Context-aware JA/KO/ZH -> EN/VI subtitle translation via local llama-server."""
+"""Stage 3: Context-aware JA/KO/ZH/EN -> 11 global languages subtitle translation via local llama-server."""
 
 from __future__ import annotations
 
@@ -8,17 +8,48 @@ from pathlib import Path
 import re
 from typing import Any, Protocol, Sequence
 
-from Engine.asr_guards import strip_invisible_unicode
+from Engine.asr_guards import detect_script_language, script_mismatch, strip_invisible_unicode
 from Engine.config import get_active_profile, resolve_llm_path
 from Engine.hardware import resolve_runtime_flags
 from Engine.llm import IncompleteResponse, llama_server
 from Engine.srt_utils import Cue, read_subtitle_file, wrap_vietnamese_cue, write_srt
 
 SOURCE_LANGS = ("auto", "ja", "ko", "zh", "en")
-TARGET_LANGS = ("en", "vi")
+TARGET_LANGS = ("en", "vi", "es", "fr", "de", "pt", "id", "th", "ja", "ko", "zh")
 
+TARGET_LANG_NAMES: dict[str, str] = {
+    "en": "English",
+    "vi": "Vietnamese",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "pt": "Portuguese",
+    "id": "Indonesian",
+    "th": "Thai",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Simplified Chinese",
+}
+
+TARGET_LANG_ISO639_2: dict[str, str] = {
+    "en": "eng",
+    "vi": "vie",
+    "es": "spa",
+    "fr": "fre",
+    "de": "ger",
+    "pt": "por",
+    "id": "ind",
+    "th": "tha",
+    "ja": "jpn",
+    "ko": "kor",
+    "zh": "chi",
+}
+
+_HAS_KANA_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF]")
+_HAS_HAN_RE = re.compile(r"[\u4E00-\u9FFF]")
 _HAS_JP_RE = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]")
 _HAS_KO_RE = re.compile(r"[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]")
+_HAS_TH_RE = re.compile(r"[\u0E00-\u0E7F]")
 _VI_DIACRITIC_RE = re.compile(
     r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]"
 )
@@ -91,38 +122,143 @@ class JsonChatClient(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def target_no_residue_rule(target_lang: str) -> str:
+    """Return a target-specific script cleanliness rule for translation prompts."""
+    norm_tgt = (target_lang or "en").strip().lower()
+    if norm_tgt == "ja":
+        return (
+            "Output 100% natural Japanese (Kanji/Hiragana/Katakana) with ZERO leftover "
+            "Korean Hangul or untranslated source text."
+        )
+    if norm_tgt == "ko":
+        return (
+            "Output 100% natural Korean (Hangul) with ZERO leftover Japanese Kana, "
+            "Chinese characters, or untranslated source text."
+        )
+    if norm_tgt == "zh":
+        return (
+            "Output 100% natural Simplified Chinese with ZERO leftover Japanese Kana, "
+            "Korean Hangul, or untranslated source text."
+        )
+    if norm_tgt == "th":
+        return (
+            "Output 100% natural Thai script with ZERO leftover Japanese, Korean, "
+            "Chinese, or untranslated source text."
+        )
+    if norm_tgt == "en":
+        return "Output 100% English with ZERO leftover Japanese, Korean, or Chinese characters."
+    tgt_name = TARGET_LANG_NAMES.get(norm_tgt, "English")
+    return (
+        f"Output 100% natural {tgt_name} with ZERO leftover Japanese, Korean, "
+        "Chinese, or untranslated source text."
+    )
+
+
+def check_target_script_residue(
+    text: str,
+    target_lang: str,
+    *,
+    source_lang: str = "auto",
+) -> str | None:
+    """Detect forbidden source-script residue or English leakage for a given target language."""
+    tgt = (target_lang or "en").strip().lower()
+    src = (source_lang or "auto").strip().lower()
+    if not text:
+        return None
+
+    if tgt == "ja":
+        if _HAS_KO_RE.search(text):
+            return "korean_residue"
+        if src in ("zh", "auto") and script_mismatch(text, "ja") == "chinese_script_mismatch":
+            return "chinese_residue"
+        if (
+            not _HAS_JP_RE.search(text)
+            and len(re.findall(r"[A-Za-z]{2,}", text)) >= 3
+            and _EN_STOPWORDS_RE.search(text)
+        ):
+            return "english_leak"
+        return None
+
+    if tgt == "ko":
+        if _HAS_JP_RE.search(text):
+            return "cjk_residue"
+        if (
+            not _HAS_KO_RE.search(text)
+            and len(re.findall(r"[A-Za-z]{2,}", text)) >= 3
+            and _EN_STOPWORDS_RE.search(text)
+        ):
+            return "english_leak"
+        return None
+
+    if tgt == "zh":
+        if _HAS_KANA_RE.search(text):
+            return "japanese_residue"
+        if _HAS_KO_RE.search(text):
+            return "korean_residue"
+        if (
+            not _HAS_HAN_RE.search(text)
+            and len(re.findall(r"[A-Za-z]{2,}", text)) >= 3
+            and _EN_STOPWORDS_RE.search(text)
+        ):
+            return "english_leak"
+        return None
+
+    if _HAS_JP_RE.search(text):
+        return "cjk_residue"
+    if _HAS_KO_RE.search(text):
+        return "korean_residue"
+    if (
+        tgt == "vi"
+        and not _VI_DIACRITIC_RE.search(text)
+        and len(re.findall(r"[A-Za-z]{2,}", text)) >= 2
+        and _EN_STOPWORDS_RE.search(text)
+    ):
+        return "english_leak"
+    if (
+        tgt == "th"
+        and not _HAS_TH_RE.search(text)
+        and len(re.findall(r"[A-Za-z]{2,}", text)) >= 3
+        and _EN_STOPWORDS_RE.search(text)
+    ):
+        return "english_leak"
+    return None
+
+
 def build_system_prompt(source_lang: str, target_lang: str) -> str:
     src_en = {
-        "auto": "Japanese, Korean, or Chinese",
+        "auto": "Japanese, Korean, Chinese, or English",
         "ja": "Japanese",
         "ko": "Korean",
         "zh": "Chinese",
         "en": "English",
-    }.get(source_lang, "Japanese, Korean, or Chinese")
+    }.get(source_lang, "Japanese, Korean, Chinese, or English")
     src_vi = {
-        "auto": "tiếng Nhật, Hàn hoặc Trung",
+        "auto": "tiếng Nhật, Hàn, Trung hoặc Anh",
         "ja": "tiếng Nhật",
         "ko": "tiếng Hàn",
         "zh": "tiếng Trung",
         "en": "tiếng Anh",
-    }.get(source_lang, "tiếng Nhật, Hàn hoặc Trung")
+    }.get(source_lang, "tiếng Nhật, Hàn, Trung hoặc Anh")
 
-    if target_lang == "en":
+    if target_lang == "vi":
         return (
-            f"You are a professional subtitle translator from {src_en} into natural, concise English.\n"
-            "Rules:\n"
-            "1. Keep subtitles idiomatic and faithful to previous_context and next_preview.\n"
-            "2. Keep character names and terms consistent using glossary_terms.\n"
-            "3. Translate ONLY items in current_batch with exact 1-to-1 IDs matching the JSON schema.\n"
-            "4. Output 100% English with ZERO leftover Japanese, Korean, or Chinese characters."
+            f"Bạn là biên dịch viên phụ đề chuyên nghiệp từ {src_vi} sang tiếng Việt tự nhiên, ngắn gọn.\n"
+            "Nguyên tắc bắt buộc:\n"
+            "1. Bám sát ngữ cảnh previous_context và next_preview, giữ nhất quán xưng hô theo pronoun_rule.\n"
+            "2. Đối chiếu glossary_terms để giữ nhất quán tên riêng và thuật ngữ.\n"
+            "3. Chỉ dịch đúng các mục trong current_batch, khớp 100% từng id theo JSON schema.\n"
+            "4. Toàn bộ câu dịch phải là 100% tiếng Việt, tuyệt đối không để sót chữ Nhật, Hàn, Trung hay tiếng Anh thừa."
         )
+
+    tgt_name = TARGET_LANG_NAMES.get(target_lang, "English")
+    no_residue = target_no_residue_rule(target_lang)
     return (
-        f"Bạn là biên dịch viên phụ đề chuyên nghiệp từ {src_vi} sang tiếng Việt tự nhiên, ngắn gọn.\n"
-        "Nguyên tắc bắt buộc:\n"
-        "1. Bám sát ngữ cảnh previous_context và next_preview, giữ nhất quán xưng hô theo pronoun_rule.\n"
-        "2. Đối chiếu glossary_terms để giữ nhất quán tên riêng và thuật ngữ.\n"
-        "3. Chỉ dịch đúng các mục trong current_batch, khớp 100% từng id theo JSON schema.\n"
-        "4. Toàn bộ câu dịch phải là 100% tiếng Việt, tuyệt đối không để sót chữ Nhật, Hàn, Trung hay tiếng Anh thừa."
+        f"You are a professional subtitle translator from {src_en} into natural, concise {tgt_name}.\n"
+        "Rules:\n"
+        "1. Keep subtitles idiomatic and faithful to previous_context, next_preview, and pronoun_rule.\n"
+        "2. Keep character names and terms consistent using glossary_terms.\n"
+        "3. Translate ONLY items in current_batch with exact 1-to-1 IDs matching the JSON schema.\n"
+        f"4. {no_residue}"
     )
 
 
@@ -145,9 +281,9 @@ def load_translation_rules(
         "source_lang": norm_src,
         "target_lang": norm_tgt,
         "default_pronouns": (
-            "natural subtitle tone consistent across scenes"
-            if norm_tgt == "en"
-            else "chọn xưng hô tự nhiên theo vai vế và nhất quán xuyên suốt cảnh"
+            "chọn xưng hô tự nhiên theo vai vế và nhất quán xuyên suốt cảnh"
+            if norm_tgt == "vi"
+            else "natural subtitle tone and register consistent across scenes"
         ),
         "terms": {},
         "notes": [],
@@ -167,9 +303,9 @@ def load_translation_rules(
 
     if pronouns and pronouns.strip():
         merged["pronoun_rule"] = (
-            f"Use register/tone '{pronouns.strip()}' consistently."
-            if norm_tgt == "en"
-            else f"Bắt buộc dùng cặp xưng hô '{pronouns.strip()}' nhất quán trong cảnh."
+            f"Bắt buộc dùng cặp xưng hô '{pronouns.strip()}' nhất quán trong cảnh."
+            if norm_tgt == "vi"
+            else f"Use register/tone '{pronouns.strip()}' consistently."
         )
     else:
         merged["pronoun_rule"] = merged["default_pronouns"]
@@ -222,6 +358,7 @@ def _needs_repair(
     context_sources: Sequence[str] = (),
     prev_outs: Sequence[tuple[str, str]] = (),
     sibling_outs: Sequence[tuple[str, str]] = (),
+    source_lang: str = "auto",
     target_lang: str = "en",
 ) -> str | None:
     stripped = strip_invisible_unicode(out_text).strip()
@@ -244,17 +381,18 @@ def _needs_repair(
     for token in keep_src:
         if token:
             check_text = check_text.replace(token, "")
-    if _HAS_JP_RE.search(check_text):
-        return "cjk_residue"
-    if _HAS_KO_RE.search(check_text):
-        return "korean_residue"
+    residue = check_target_script_residue(check_text, target_lang, source_lang=source_lang)
+    if residue:
+        return residue
     if (
-        target_lang == "vi"
-        and not _VI_DIACRITIC_RE.search(check_text)
-        and len(re.findall(r"[A-Za-z]{2,}", check_text)) >= 2
+        target_lang != "en"
+        and (source_lang == "en" or (source_lang == "auto" and detect_script_language(src) == "en"))
+        and len(norm_src) >= 16
+        and norm_out == norm_src
+        and len(re.findall(r"[A-Za-z]{2,}", check_text)) >= 4
         and _EN_STOPWORDS_RE.search(check_text)
     ):
-        return "english_leak"
+        return "untranslated_source_echo"
     if len(stripped) > max(120, len(src) * 8):
         return "abnormally_long"
 
@@ -357,11 +495,14 @@ def _repair_single_line(
     reason: str,
 ) -> str:
     target_lang = str(rules.get("target_lang", "en"))
-    instr = (
-        f"Previous translation failed '{reason}'. Retranslate ONLY current_line into 100% natural English with zero CJK/Hangul."
-        if target_lang == "en"
-        else f"Bản dịch trước bị lỗi '{reason}'. Hãy dịch lại duy nhất current_line sang 100% tiếng Việt tự nhiên."
-    )
+    if target_lang == "vi":
+        instr = f"Bản dịch trước bị lỗi '{reason}'. Hãy dịch lại duy nhất current_line sang 100% tiếng Việt tự nhiên."
+    else:
+        tgt_name = TARGET_LANG_NAMES.get(target_lang, "English")
+        instr = (
+            f"Previous translation failed '{reason}'. Retranslate ONLY current_line into "
+            f"100% natural {tgt_name}. {target_no_residue_rule(target_lang)}"
+        )
     payload: dict[str, Any] = {
         "instruction": instr,
         "pronoun_rule": rules["pronoun_rule"],
@@ -404,7 +545,7 @@ def extract_auto_glossary(
         char_budget += len(line) + 1
         idx_f += step
 
-    tgt_name = "English" if target_lang == "en" else "Vietnamese"
+    tgt_name = TARGET_LANG_NAMES.get(target_lang, "English")
     system_prompt = (
         f"Extract a 1-sentence scene theme in {tgt_name} and up to 8 recurring proper names/special terms "
         f"(repeating >= 2 times, not in existing_terms) with their {tgt_name} equivalents. "
@@ -524,6 +665,7 @@ def translate_segments(
                 context_sources=context_sources,
                 prev_outs=prev_outs,
                 sibling_outs=orig_siblings,
+                source_lang=source_lang,
                 target_lang=target_lang,
             )
             if issue:
@@ -543,6 +685,7 @@ def translate_segments(
                     context_sources=context_sources,
                     prev_outs=prev_outs,
                     sibling_outs=live_siblings,
+                    source_lang=source_lang,
                     target_lang=target_lang,
                 )
                 if still_bad:
@@ -627,12 +770,13 @@ def run_translate_stage(
 
     audit["llm_model"] = model_path.name
     audit["hardware_profile"] = profile.id
+    max_line_chars = 22 if target_lang in ("ja", "zh") else 42
     cues = [
         Cue(
             index=int(item["id"]),
             start=float(item["start"]),
             end=float(item["end"]),
-            text=wrap_vietnamese_cue(item["text"], max_line_chars=42, max_lines=2) if wrap_lines else item["text"],
+            text=wrap_vietnamese_cue(item["text"], max_line_chars=max_line_chars, max_lines=2) if wrap_lines else item["text"],
         )
         for item in translated
     ]
@@ -650,7 +794,9 @@ def segments_from_subtitle(sub_path: Path) -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stage 3: Translate JA/KO/ZH segments to EN/VI.")
+    parser = argparse.ArgumentParser(
+        description="Stage 3: Translate JA/KO/ZH/EN segments to 11 global languages."
+    )
     parser.add_argument("--segments", required=True, type=Path)
     parser.add_argument("--out-srt", required=True, type=Path)
     parser.add_argument("--audit-out", required=True, type=Path)

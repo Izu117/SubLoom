@@ -1,4 +1,4 @@
-"""Single-line contextual live translator for JA / KO / ZH -> EN / VI (100% local & SFW)."""
+"""Single-line contextual live translator for JA / KO / ZH / EN -> 11 global languages (100% local & SFW)."""
 
 from __future__ import annotations
 
@@ -12,16 +12,23 @@ from typing import Any
 from Engine.asr_guards import (
     clean_qwen_artifacts,
     detect_script_language,
-    has_cjk_or_hangul,
     primary_language,
     strip_invisible_unicode,
 )
 from Engine.llm import IncompleteResponse
 from Engine.srt_utils import clean_source_text
-from Engine.translate import JsonChatClient, load_translation_rules
+from Engine.translate import (
+    JsonChatClient,
+    SOURCE_LANGS,
+    TARGET_LANGS,
+    TARGET_LANG_NAMES,
+    check_target_script_residue,
+    load_translation_rules,
+    target_no_residue_rule,
+)
 
-VALID_SOURCE_LANGS = ("auto", "ja", "ko", "zh", "en")
-VALID_TARGET_LANGS = ("en", "vi")
+VALID_SOURCE_LANGS = SOURCE_LANGS
+VALID_TARGET_LANGS = TARGET_LANGS
 
 LIVE_TRANSLATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -37,23 +44,26 @@ _SRC_NAME_VI = {"ja": "tiếng Nhật", "ko": "tiếng Hàn", "zh": "tiếng Tru
 
 
 def _build_live_prompt(src_lang: str, tgt_lang: str) -> str:
-    if tgt_lang == "en":
-        src_name = _SRC_NAME_EN.get(src_lang, "Japanese/Korean/Chinese")
+    if tgt_lang == "vi":
+        src_name = _SRC_NAME_VI.get(src_lang, "tiếng Nhật/Hàn/Trung/Anh")
         return (
-            f"You are a fast, accurate live subtitle translator from {src_name} into natural, concise English.\n"
-            "Rules:\n"
-            "1. Keep subtitles short and idiomatic, maintaining continuity with previous_context.\n"
-            "2. Follow style_note and glossary_terms whenever provided.\n"
-            "3. Output 100% English with ZERO leftover Japanese, Korean, or Chinese characters.\n"
-            '4. Return ONLY valid JSON {"text": "..."} with no commentary.'
+            f"Bạn là biên dịch viên phụ đề trực tiếp từ {src_name} sang tiếng Việt tự nhiên, ngắn gọn.\n"
+            "Nguyên tắc:\n"
+            "1. Dịch đúng ngữ cảnh previous_context, tuân thủ pronoun_rule và glossary_terms nếu có.\n"
+            "2. Tuyệt đối không để sót chữ Nhật, Hàn hay Trung.\n"
+            '3. Chỉ trả về JSON hợp lệ {"text": "..."}, không thêm giải thích.'
         )
-    src_name = _SRC_NAME_VI.get(src_lang, "tiếng Nhật/Hàn/Trung/Anh")
+
+    src_name = _SRC_NAME_EN.get(src_lang, "Japanese/Korean/Chinese/English")
+    tgt_name = TARGET_LANG_NAMES.get(tgt_lang, "English")
+    no_residue = target_no_residue_rule(tgt_lang)
     return (
-        f"Bạn là biên dịch viên phụ đề trực tiếp từ {src_name} sang tiếng Việt tự nhiên, ngắn gọn.\n"
-        "Nguyên tắc:\n"
-        "1. Dịch đúng ngữ cảnh previous_context, tuân thủ pronoun_rule và glossary_terms nếu có.\n"
-        "2. Tuyệt đối không để sót chữ Nhật, Hàn hay Trung.\n"
-        '3. Chỉ trả về JSON hợp lệ {"text": "..."}, không thêm giải thích.'
+        f"You are a fast, accurate live subtitle translator from {src_name} into natural, concise {tgt_name}.\n"
+        "Rules:\n"
+        "1. Keep subtitles short and idiomatic, maintaining continuity with previous_context.\n"
+        "2. Follow style_note and glossary_terms whenever provided.\n"
+        f"3. {no_residue}\n"
+        '4. Return ONLY valid JSON {"text": "..."} with no commentary.'
     )
 
 
@@ -81,7 +91,7 @@ def normalize_routing(
 
 
 class LiveTranslator:
-    """Maintains a sliding 5-line context window and translates single live cues (JA/KO/ZH -> EN/VI)."""
+    """Maintains a sliding 5-line context window and translates single live cues to 11 global languages."""
 
     def __init__(
         self,
@@ -231,12 +241,13 @@ class LiveTranslator:
                 if attempt == 1:
                     out_text = ""
 
-        if resolved_lang in ("ja", "ko", "zh") and (not out_text or has_cjk_or_hangul(out_text)):
-            retry_instr = (
-                "Translate into 100% natural English with ZERO Japanese, Korean, or Chinese characters."
-                if tgt_lang == "en"
-                else "Dịch sang 100% tiếng Việt tự nhiên, KHÔNG để sót chữ Nhật, Hàn hay Trung."
-            )
+        residue = check_target_script_residue(out_text, tgt_lang, source_lang=resolved_lang) if out_text else "empty"
+        if residue is not None:
+            if tgt_lang == "vi":
+                retry_instr = "Dịch sang 100% tiếng Việt tự nhiên, KHÔNG để sót chữ Nhật, Hàn hay Trung."
+            else:
+                tgt_name = TARGET_LANG_NAMES.get(tgt_lang, "English")
+                retry_instr = f"Translate into 100% natural {tgt_name}. {target_no_residue_rule(tgt_lang)}"
             retry_payload: dict[str, Any] = {
                 "instruction": retry_instr,
                 "previous_context": history_snap[-3:],
@@ -255,7 +266,7 @@ class LiveTranslator:
                     out_text = candidate
             except (IncompleteResponse, ValueError, KeyError, TypeError):
                 pass
-            if has_cjk_or_hangul(out_text):
+            if out_text and check_target_script_residue(out_text, tgt_lang, source_lang=resolved_lang) is not None:
                 out_text = ""
 
         llm_ms = int(round((time.perf_counter() - t0) * 1000))
