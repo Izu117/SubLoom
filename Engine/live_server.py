@@ -278,7 +278,7 @@ def create_app(
     *,
     lifespan: Any = None,
 ) -> FastAPI:
-    app = FastAPI(title="Subtitles-Open Live Server", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="SubLoom Live Server", version="1.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^(chrome-extension://[a-z0-9-]+|extension://[a-z0-9-]+|https?://(127\.0\.0\.1|localhost)(:\d+)?)$",
@@ -304,7 +304,7 @@ def create_app(
         info: ServerRuntimeInfo = app.state.server_info
         return {
             "status": "ok" if (app.state.asr_engine and app.state.llm_client) else "starting",
-            "service": "subtitles-open",
+            "service": "subloom",
             "hardware_profile": info.hardware_profile,
             "llama_backend": info.llama_backend,
             "asr": info.asr_name,
@@ -743,7 +743,7 @@ def build_runtime_app(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Subtitles-Open local live subtitle server (GTX & RTX).")
+    parser = argparse.ArgumentParser(description="SubLoom local live subtitle server (GTX & RTX).")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--profile", default="auto", help="auto | gtx-low | gtx-8gb | rtx-mid | rtx-high")

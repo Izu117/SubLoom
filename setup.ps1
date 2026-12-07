@@ -12,7 +12,7 @@ $VenvDir = Join-Path $Root "Engine\venv"
 $VenvPy = Join-Path $VenvDir "Scripts\python.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Subtitles-Open Setup (JA / KO / ZH / EN -> EN / VI)" -ForegroundColor Cyan
+Write-Host "  SubLoom Setup (JA / KO / ZH / EN -> EN / VI)" -ForegroundColor Cyan
 Write-Host "  100% Local Offline & Live Subtitles for GTX & RTX GPUs" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""

@@ -1,4 +1,4 @@
-"""Unit tests for Subtitles-Open offline SRT/VTT/ASS parsing, translation guards, and pipeline safety."""
+"""Unit tests for SubLoom offline SRT/VTT/ASS parsing, translation guards, and pipeline safety."""
 
 from __future__ import annotations
 

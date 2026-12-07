@@ -46,7 +46,7 @@ if ($Fast) { $ArgsList += "--no-demucs" }
 if ($Mux) { $ArgsList += "--mux" }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Subtitles-Open Offline Pipeline" -ForegroundColor Cyan
+Write-Host "  SubLoom Offline Pipeline" -ForegroundColor Cyan
 Write-Host "  Input  : $Resolved" -ForegroundColor White
 Write-Host "  Lang   : $SourceLang -> $TargetLang | Profile: $Profile" -ForegroundColor White
 Write-Host "==========================================================" -ForegroundColor Cyan

@@ -1,14 +1,14 @@
 <div align="center">
 
-<img src="docs/logo.png" alt="Subtitles-Open Logo" width="84" height="84" />
+<img src="docs/logo.png" alt="SubLoom Logo" width="84" height="84" />
 
-# Subtitles-Open
+# SubLoom
 
 **100% Local AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → EN / VI)**
 *Tuned automatically for both NVIDIA GTX (Vulkan) and NVIDIA RTX (CUDA) GPUs*
 
-[![CI](https://github.com/Izu117/Subtitles-Open/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/Subtitles-Open/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Izu117/Subtitles-Open?color=2563eb)](https://github.com/Izu117/Subtitles-Open/releases)
+[![CI](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Izu117/SubLoom?color=2563eb)](https://github.com/Izu117/SubLoom/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#quick-start-windows-10--11)
 [![GPU: GTX & RTX](https://img.shields.io/badge/GPU-GTX%20Vulkan%20%7C%20RTX%20CUDA-76B900?logo=nvidia&logoColor=white)](#gpu-hardware-tiers-gtx-vs-rtx)
@@ -18,7 +18,7 @@
 
 <br />
 
-<img src="docs/preview-live.png" alt="Subtitles-Open Live Browser Overlay and Extension Popup Preview" width="100%" />
+<img src="docs/preview-live.png" alt="SubLoom Live Browser Overlay and Extension Popup Preview" width="100%" />
 
 *No cloud API keys, no subscriptions, no data leaves your machine.*
 
@@ -79,7 +79,7 @@ Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and
 1. Double-click **`Live-Sub.bat`** (or run `.\Live-Sub.ps1 -Port 8766`). Wait until `[live-server] Ready!` appears.
 2. Open **`chrome://extensions`** (Chrome) or **`edge://extensions`** (Edge).
 3. Turn on **Developer mode** → click **Load unpacked** → select the **`Extension`** folder inside this repository.
-4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **Subtitles-Open Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`English / Vietnamese`), and click **Start live subtitles on this tab**.
+4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **SubLoom Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`English / Vietnamese`), and click **Start live subtitles on this tab**.
 
 ---
 
@@ -138,7 +138,7 @@ flowchart LR
 ## Project Structure
 
 ```text
-Subtitles-Open/
+SubLoom/
 ├── Engine/
 │   ├── hardware.py         # GPU detection & GTX/RTX profile resolver
 │   ├── config.py           # Self-contained paths, model specs, --check

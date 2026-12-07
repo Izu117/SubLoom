@@ -23,7 +23,7 @@ if ($Llm) { $ArgsList += @("--llm", $Llm) }
 if ($GpuLayers -ge 0) { $ArgsList += @("--gpu-layers", "$GpuLayers") }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Subtitles-Open Live Server (127.0.0.1:$Port)" -ForegroundColor Cyan
+Write-Host "  SubLoom Live Server (127.0.0.1:$Port)" -ForegroundColor Cyan
 Write-Host "  Profile: $Profile | Press Ctrl+C to stop" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 

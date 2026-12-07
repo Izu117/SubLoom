@@ -291,7 +291,7 @@ def run_checks(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Inspect Subtitles-Open environment and hardware profile.")
+    parser = argparse.ArgumentParser(description="Inspect SubLoom environment and hardware profile.")
     parser.add_argument("--check", action="store_true", help="Run full verification for active profile.")
     parser.add_argument("--profile", default="auto", help="Override profile (auto|gtx-low|gtx-8gb|rtx-mid|rtx-high)")
     parser.add_argument("--live-only", action="store_true", help="Verify only live ASR/LLM assets.")

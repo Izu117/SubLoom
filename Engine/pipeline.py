@@ -313,7 +313,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Subtitles-Open: 100% Local JA/KO/ZH -> EN/VI Pipeline (GTX & RTX)")
+    parser = argparse.ArgumentParser(description="SubLoom: 100% Local JA/KO/ZH/EN -> EN/VI Pipeline (GTX & RTX)")
     parser.add_argument("--input", required=True, type=Path, help="Video or subtitle file (.srt/.vtt/.ass/.ssa)")
     parser.add_argument("--run", default=None)
     parser.add_argument("--profile", default="auto", help="auto | gtx-low | gtx-8gb | rtx-mid | rtx-high")

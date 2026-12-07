@@ -128,7 +128,7 @@ async function refreshHealth() {
       return;
     }
     const isValidServer =
-      data.service === "subtitles-open" &&
+      (data.service === "subloom" || data.service === "subtitles-open") &&
       typeof data.asr === "string" &&
       data.asr.length > 0 &&
       typeof data.llm_profile === "string" &&
@@ -136,7 +136,7 @@ async function refreshHealth() {
     if (!isValidServer) {
       serverOnline = false;
       el.serverDot.classList.remove("online");
-      el.healthLine.textContent = `Port ${port} is used by another service (not Subtitles-Open)`;
+      el.healthLine.textContent = `Port ${port} is used by another service (not SubLoom)`;
       el.vramLine.textContent = `Change port or stop the other app on port ${port}`;
       renderButton();
       return;
@@ -163,7 +163,7 @@ async function refreshHealth() {
     serverOnline = false;
     el.serverDot.classList.remove("online");
     el.healthLine.textContent = `Server offline (127.0.0.1:${port})`;
-    el.vramLine.textContent = "Run Live-Sub.bat from your Subtitles-Open folder";
+    el.vramLine.textContent = "Run Live-Sub.bat from your SubLoom folder";
     renderButton();
   }
 }
@@ -200,13 +200,13 @@ async function saveAndPushConfig() {
   const settings = readFormSettings();
   el.fontSizeVal.textContent = String(settings.fontSize);
   el.bottomOffsetVal.textContent = String(settings.bottomOffset);
-  await chrome.storage.local.set({ subtitlesOpenSettings: settings });
+  await chrome.storage.local.set({ subloomSettings: settings });
   await chrome.runtime.sendMessage({ type: "UPDATE_CONFIG", settings }).catch(() => {});
 }
 
 async function init() {
-  const stored = await chrome.storage.local.get("subtitlesOpenSettings");
-  applyFormSettings({ ...DEFAULT_SETTINGS, ...(stored.subtitlesOpenSettings || {}) });
+  const stored = await chrome.storage.local.get(["subloomSettings", "subtitlesOpenSettings"]);
+  applyFormSettings({ ...DEFAULT_SETTINGS, ...(stored.subtitlesOpenSettings || {}), ...(stored.subloomSettings || {}) });
 
   for (const inputEl of [
     el.sourceLangSelect,
@@ -255,7 +255,7 @@ async function init() {
           throw new Error("No active browser tab found.");
         }
         const settings = readFormSettings();
-        await chrome.storage.local.set({ subtitlesOpenSettings: settings });
+        await chrome.storage.local.set({ subloomSettings: settings });
         const resp = await chrome.runtime.sendMessage({
           type: "START_LIVE",
           tabId: tab.id,

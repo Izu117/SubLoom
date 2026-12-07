@@ -1,4 +1,4 @@
-"""Unit tests for Subtitles-Open live VAD, draft buffer, translator, and FastAPI/WebSocket server."""
+"""Unit tests for SubLoom live VAD, draft buffer, translator, and FastAPI/WebSocket server."""
 
 from __future__ import annotations
 
@@ -168,7 +168,7 @@ def test_live_server_health_rest_and_ws_protocol() -> None:
         assert h.status_code == 200
         hjson = h.json()
         assert hjson["status"] == "ok"
-        assert hjson["service"] == "subtitles-open"
+        assert hjson["service"] == "subloom"
         assert hjson["hardware_profile"] == "gtx-low"
         assert hjson["llama_backend"] == "vulkan"
         assert hjson["asr"] == "whisper-small"

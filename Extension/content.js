@@ -1,6 +1,6 @@
 (() => {
-  const HOST_ID = "subtitles-open-host";
-  const YT_STYLE_ID = "subtitles-open-yt-hide";
+  const HOST_ID = "subloom-host";
+  const YT_STYLE_ID = "subloom-yt-hide";
   const CLEAR_DELAY_MS = 6000;
   const CHILDLESS_TAGS = new Set(["AUDIO", "CANVAS", "EMBED", "IFRAME", "IMG", "OBJECT", "VIDEO"]);
   const isTopFrame = window === window.top;
@@ -850,7 +850,7 @@
       syncOverlayMount();
       boxEl.classList.add("visible", "error");
       draftEl.textContent = "";
-      outEl.textContent = `[Subtitles-Open] ${msg.message || "Local server connection error"}`;
+      outEl.textContent = `[SubLoom] ${msg.message || "Local server connection error"}`;
       srcEl.textContent = "";
       badgeEl.textContent = "";
       scheduleClear();

@@ -1,4 +1,4 @@
-"""Automatic asset downloader for Subtitles-Open (ffmpeg, llama-server Vulkan/CUDA/CPU, ASR, and GGUF)."""
+"""Automatic asset downloader for SubLoom (ffmpeg, llama-server Vulkan/CUDA/CPU, ASR, and GGUF)."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def _download_file(url: str, dest: Path, *, retries: int = 3) -> None:
 
     for attempt in range(1, max(1, retries) + 1):
         try:
-            req = Request(url, headers={"User-Agent": "Subtitles-Open-Downloader/1.1"})
+            req = Request(url, headers={"User-Agent": "SubLoom-Downloader/1.1"})
             with urlopen(req, timeout=180) as resp, part_path.open("wb") as out:
                 total_hdr = resp.headers.get("Content-Length")
                 total_bytes = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
@@ -241,7 +241,7 @@ def download_llama_server(backend: str, *, force: bool = False) -> Path:
         return LLAMA_SERVER
     LLAMA_DIR.mkdir(parents=True, exist_ok=True)
     print(f"[download] Querying recent ggml-org/llama.cpp releases (backend={backend})...", flush=True)
-    req = Request(LLAMA_RELEASES_API, headers={"User-Agent": "Subtitles-Open-Downloader/1.1"})
+    req = Request(LLAMA_RELEASES_API, headers={"User-Agent": "SubLoom-Downloader/1.1"})
     with urlopen(req, timeout=30) as resp:
         payload = json.load(resp)
 

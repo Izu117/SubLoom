@@ -1,6 +1,6 @@
 const DEFAULT_PORT = 8766;
 const OFFSCREEN_PATH = "offscreen.html";
-const SESSION_KEY = "subtitlesOpenSession";
+const SESSION_KEY = "subloomSession";
 
 const DEFAULT_SETTINGS = {
   source_lang: "auto",
