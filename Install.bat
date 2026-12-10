@@ -20,28 +20,27 @@ if errorlevel 1 (
     exit /b 1
 )
 
-REM Forward explicit CLI arguments directly to setup.ps1 (e.g. Install.bat -Profile gtx-low -LiveOnly)
-if not "%~1"=="" (
-    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" %*
-    set "EXIT_CODE=%ERRORLEVEL%"
-    goto :finish
-)
+REM Forward explicit CLI arguments directly to setup.ps1 (e.g. Install.bat -Lite)
+if not "%~1"=="" goto :explicit
 
 echo ==========================================================
-echo   SubLoom - 1-Click Local Installer (Windows 10 / 11)
-echo   100%% Local AI Subtitles (JA / KO / ZH / EN -^> 11 Languages)
-echo   Auto-detects NVIDIA GTX (Vulkan) and RTX (CUDA) GPUs
+echo   SubLoom v1.3.0 Installer (Windows 10 / 11 x64)
+echo   Live AI Subtitles (JA / KO / ZH / EN -^> 11 Languages)
+echo   Auto-detects NVIDIA GPUs and no-GPU laptops
 echo ==========================================================
 echo.
 echo Select installation mode:
 echo   [1] Full Install (Live Overlay + Offline Video/SRT Pipeline) [Recommended]
 echo   [2] Live-Only Install (Smaller download - Live Browser Overlay only)
+echo   [0] Lite Install (CPU Whisper + Free Google Translate)
 echo.
 set "INSTALL_MODE="
-set /p "INSTALL_MODE=Choose 1 or 2 [default 1]: "
+set /p "INSTALL_MODE=Choose 0, 1, or 2 [default 1]: "
 
 set "EXTRA_ARGS="
-if "%INSTALL_MODE%"=="2" (
+if "%INSTALL_MODE%"=="0" (
+    set "EXTRA_ARGS=-Lite"
+) else if "%INSTALL_MODE%"=="2" (
     set "EXTRA_ARGS=-LiveOnly"
     echo.
     echo [Install] Selected: Live-Only Install
@@ -53,16 +52,20 @@ if "%INSTALL_MODE%"=="2" (
 echo.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" %EXTRA_ARGS%
 set "EXIT_CODE=%ERRORLEVEL%"
+goto :finish
+
+:explicit
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" %*
+set "EXIT_CODE=%ERRORLEVEL%"
 
 :finish
 echo.
 if "%EXIT_CODE%"=="0" (
     echo ==========================================================
     echo   SubLoom is ready!
-    echo   - Double-click Live-Sub.bat to launch Live Server + Web UI
+    echo   - Double-click SubLoomTray.exe to launch the live server
     echo     Dashboard: http://127.0.0.1:8766
     echo   - Load the "Extension" folder in chrome://extensions
-    echo   - Drag-and-drop files in the Web UI or onto Translate-Sub.bat
     echo ==========================================================
 ) else (
     echo ==========================================================

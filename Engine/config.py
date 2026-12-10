@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 from Engine.hardware import (
     HARDWARE_PROFILES,
+    GpuInfo,
     HardwareProfile,
     detect_gpu_info,
     get_profile,
@@ -30,6 +32,11 @@ LLM_DIR = MODELS_DIR / "LLM"
 CACHE_DIR = ROOT / "Cache"
 OUTPUT_DIR = ROOT / "Output_Subtitles"
 LOCAL_CONFIG_PATH = ROOT / "config.local.json"
+LITE_PROFILE = replace(
+    HARDWARE_PROFILES["gtx-low"], id="lite", label="No-GPU laptop",
+    summary="CPU Whisper int8 and Free Google Translate", torch_cuda_tag="cpu",
+    llama_backend="cpu", offline_asr="whisper-small",
+)
 
 ASR_MODEL_SPECS: dict[str, dict[str, Any]] = {
     "whisper-small": {
@@ -114,16 +121,22 @@ def save_local_config(data: dict[str, Any]) -> None:
     LOCAL_CONFIG_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def get_install_profile(name: str, gpu: GpuInfo | None = None) -> HardwareProfile:
+    return LITE_PROFILE if name.strip().lower() == "lite" else get_profile(name, gpu)
+
+
 def get_active_profile(override: str | None = None) -> HardwareProfile:
-    if override and override != "auto":
-        return get_profile(override)
-    env_prof = os.environ.get("SUB_PROFILE")
-    if env_prof and env_prof != "auto":
-        return get_profile(env_prof)
+    for override_name in (override, os.environ.get("SUB_PROFILE")):
+        if override_name and override_name != "auto":
+            return get_install_profile(override_name)
     saved = load_local_config().get("profile")
-    if isinstance(saved, str) and saved in HARDWARE_PROFILES:
-        return HARDWARE_PROFILES[saved]
+    if isinstance(saved, str) and (saved == "lite" or saved in HARDWARE_PROFILES):
+        return get_install_profile(saved)
     return get_profile("auto")
+
+
+def resolve_profile_flags(profile: HardwareProfile, gpu: GpuInfo) -> dict[str, Any]:
+    return resolve_runtime_flags(profile, replace(gpu, available=False) if profile.id == "lite" else gpu)
 
 
 def has_asr_model(model_id: str) -> bool:
@@ -201,13 +214,15 @@ def run_checks(
     *,
     live_only: bool = False,
     skip_models: bool = False,
+    no_llm: bool = False,
 ) -> int:
     """Verify GPU profile, ffmpeg, llama-server, Python deps, and matched ASR/LLM models."""
     configure_env()
     register_cuda_dlls()
     gpu = detect_gpu_info()
     profile = get_active_profile(profile_override)
-    flags = resolve_runtime_flags(profile, gpu)
+    flags = resolve_profile_flags(profile, gpu)
+    no_llm = no_llm or profile.id == "lite"
     expected_llama_backend = str(flags.get("llama_backend", profile.llama_backend))
     failures: list[str] = []
 
@@ -244,7 +259,10 @@ def run_checks(
         else:
             print(f"FFmpeg OK: {proc.stdout.splitlines()[0] if proc.stdout else 'ok'}")
 
-    if not LLAMA_SERVER.is_file():
+    if no_llm:
+        print("Local LLM check omitted (--no-llm).")
+        llm_to_check = []
+    elif not LLAMA_SERVER.is_file():
         failures.append(f"llama-server.exe missing: {LLAMA_SERVER}")
     else:
         proc = subprocess.run([str(LLAMA_SERVER), "--version"], cwd=LLAMA_SERVER.parent, capture_output=True, text=True)
@@ -293,16 +311,17 @@ def run_checks(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect SubLoom environment and hardware profile.")
     parser.add_argument("--check", action="store_true", help="Run full verification for active profile.")
-    parser.add_argument("--profile", default="auto", help="Override profile (auto|gtx-low|gtx-8gb|rtx-mid|rtx-high)")
+    parser.add_argument("--profile", default="auto", help="Override profile (auto|lite|gtx-low|gtx-8gb|rtx-mid|rtx-high)")
     parser.add_argument("--live-only", action="store_true", help="Verify only live ASR/LLM assets.")
     parser.add_argument("--skip-models", action="store_true", help="Skip model file verification.")
+    parser.add_argument("--no-llm", action="store_true", help="Skip llama-server and GGUF verification.")
     parser.add_argument("--print-profile-json", action="store_true", help="Print resolved GPU + profile JSON.")
     args = parser.parse_args()
 
     if args.print_profile_json:
         gpu = detect_gpu_info()
         prof = get_active_profile(args.profile)
-        flags = resolve_runtime_flags(prof, gpu)
+        flags = resolve_profile_flags(prof, gpu)
         print(json.dumps({"gpu": gpu.__dict__, "profile": prof.to_dict(), "runtime_flags": flags}, indent=2))
         return 0
     if args.check:
@@ -310,6 +329,7 @@ def main() -> int:
             args.profile if args.profile != "auto" else None,
             live_only=args.live_only,
             skip_models=args.skip_models,
+            no_llm=args.no_llm,
         )
     parser.print_help()
     return 0

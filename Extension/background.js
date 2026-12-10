@@ -8,6 +8,7 @@ const HISTORY_KEY = "subloomLiveHistory";
 const DEFAULT_SETTINGS = {
   source_lang: "auto",
   target_lang: "en",
+  translatorBackend: "auto",
   pronouns: "",
   vad_threshold: 0.35,
   showOriginal: true,
@@ -230,6 +231,7 @@ async function startLiveCapture(tabId, settings, tabMeta) {
       config: {
         source_lang: merged.source_lang || "auto",
         target_lang: merged.target_lang || "en",
+        translator_backend: merged.translatorBackend || "auto",
         pronouns: merged.pronouns || "",
         vad_threshold: Number(merged.vad_threshold || 0.35),
         drafts: merged.drafts !== false
@@ -399,6 +401,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             config: {
               source_lang: activeState.settings.source_lang || "auto",
               target_lang: activeState.settings.target_lang || "en",
+              translator_backend: activeState.settings.translatorBackend || "auto",
               pronouns: activeState.settings.pronouns || "",
               vad_threshold: Number(activeState.settings.vad_threshold || 0.35),
               drafts: activeState.settings.drafts !== false

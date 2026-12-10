@@ -22,12 +22,13 @@ from Engine.config import (
     LLM_DIR,
     LLM_MODEL_SPECS,
     configure_env,
+    get_install_profile,
     has_asr_model,
     has_llm_model,
     load_local_config,
     save_local_config,
 )
-from Engine.hardware import GpuInfo, HardwareProfile, detect_gpu_info, get_profile
+from Engine.hardware import GpuInfo, HardwareProfile, detect_gpu_info
 
 FFMPEG_ESSENTIALS_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 # ggml-org/llama.cpp publishes prebuilt Windows binaries under rolling bXXXXX releases (marked prerelease=true).
@@ -41,9 +42,11 @@ def plan_downloads(
     include_offline: bool = True,
     gpu: GpuInfo | None = None,
     installed_llama_backend: str | None = None,
+    no_llm: bool = False,
 ) -> dict[str, Any]:
     """Compute exact binaries and models required for the chosen GTX, RTX, or CPU profile."""
     effective_backend = "cpu" if (gpu is not None and not gpu.available) else profile.llama_backend
+    no_llm = no_llm or profile.id == "lite"
 
     asr_ids = [profile.live_asr]
     if include_offline and profile.offline_asr not in asr_ids:
@@ -55,10 +58,10 @@ def plan_downloads(
     if include_offline and profile.offline_llm_id not in llm_ids:
         llm_ids.append(profile.offline_llm_id)
 
-    backend_changed = (
-        installed_llama_backend is not None and installed_llama_backend != effective_backend
-    )
-    need_llama = (not LLAMA_SERVER.is_file()) or backend_changed
+    if no_llm:
+        llm_ids = []
+    backend_changed = not no_llm and installed_llama_backend not in (None, effective_backend)
+    need_llama = not no_llm and (not LLAMA_SERVER.is_file() or backend_changed)
 
     return {
         "profile": profile.id,
@@ -299,11 +302,11 @@ def download_models(plan: dict[str, Any]) -> None:
         print(f"[download] Downloading ASR {item['repo_id']} (~{item['approx_gb']} GB)...", flush=True)
         snapshot_download(item["repo_id"], local_dir=str(target_dir))
 
-    LLM_DIR.mkdir(parents=True, exist_ok=True)
     for item in plan["llm_models"]:
         if item["present"]:
             print(f"[download] LLM already present: {item['id']}", flush=True)
             continue
+        LLM_DIR.mkdir(parents=True, exist_ok=True)
         print(
             f"[download] Downloading LLM {item['repo_id']} / {item['filename']} (~{item['approx_gb']} GB)...",
             flush=True,
@@ -317,20 +320,22 @@ def download_models(plan: dict[str, Any]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download binaries and models matched to your GTX/RTX GPU.")
-    parser.add_argument("--profile", default="auto", help="auto | gtx-low | gtx-8gb | rtx-mid | rtx-high")
+    parser.add_argument("--profile", default="auto", help="auto | lite | gtx-low | gtx-8gb | rtx-mid | rtx-high")
     parser.add_argument("--live-only", action="store_true", help="Only fetch live ASR + live LLM models.")
     parser.add_argument("--skip-models", action="store_true", help="Only fetch ffmpeg and llama-server binaries.")
+    parser.add_argument("--no-llm", action="store_true", help="Only fetch ffmpeg and ASR assets.")
     parser.add_argument("--dry-run", action="store_true", help="Print resolved download plan without downloading.")
     args = parser.parse_args()
 
     gpu = detect_gpu_info()
-    profile = get_profile(args.profile, gpu)
+    profile = get_install_profile(args.profile, gpu)
     cfg = load_local_config()
     plan = plan_downloads(
         profile,
         include_offline=not args.live_only,
         gpu=gpu,
         installed_llama_backend=cfg.get("llama_backend"),
+        no_llm=args.no_llm,
     )
 
     if args.dry_run:

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from Engine import config, downloader
 from Engine.downloader import (
     plan_downloads,
     select_llama_release_assets,
@@ -85,6 +88,50 @@ def test_plan_downloads_gtx_vs_rtx_cpu_and_backend_switch() -> None:
     )
     assert switched["llama_backend_changed"] is True
     assert switched["need_llama_server"] is True
+
+
+def test_lite_profile_uses_cpu_and_only_plans_whisper_small(monkeypatch, tmp_path) -> None:
+    gpu = GpuInfo("NVIDIA GeForce RTX 4060", 8192, 8, 9, True)
+    monkeypatch.delenv("SUB_PROFILE", raising=False)
+    monkeypatch.setattr(config, "load_local_config", lambda: {"profile": "lite"})
+    monkeypatch.setattr(downloader, "FFMPEG", tmp_path / "ffmpeg.exe")
+    profile = config.get_active_profile()
+    assert profile.id == "lite"
+    flags = config.resolve_profile_flags(profile, gpu)
+    assert (flags["device"], flags["whisper_compute_type"], flags["torch_cuda_tag"]) == ("cpu", "int8", "cpu")
+    plan = plan_downloads(profile, gpu=gpu, installed_llama_backend="cuda")
+    assert plan["need_ffmpeg"]
+    assert [item["id"] for item in plan["asr_models"]] == ["whisper-small"]
+    assert not plan["need_llama_server"] and not plan["llama_backend_changed"]
+    assert plan["llm_models"] == []
+
+
+def test_no_llm_flag_preserves_asr_plan_and_passes_self_check(monkeypatch, tmp_path, capsys) -> None:
+    ffmpeg = tmp_path / "ffmpeg.exe"
+    ffmpeg.touch()
+    monkeypatch.setattr(config, "FFMPEG", ffmpeg)
+    monkeypatch.setattr(config, "LLAMA_SERVER", tmp_path / "llama-server.exe")
+    monkeypatch.setattr(config, "configure_env", lambda: None)
+    monkeypatch.setattr(config, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(config, "detect_gpu_info", lambda: GpuInfo("CPU", 0, 0, 0, False))
+    monkeypatch.setattr(config, "__import__", lambda pkg: None, raising=False)
+    monkeypatch.setattr(config, "has_asr_model", lambda model: model == "whisper-small")
+    monkeypatch.setattr(config, "has_llm_model", lambda _: pytest.fail("Unexpected GGUF check"))
+
+    def version(args, **_kwargs):
+        assert args == [str(ffmpeg), "-version"]
+        return SimpleNamespace(returncode=0, stdout="ffmpeg version test")
+
+    monkeypatch.setattr(config.subprocess, "run", version)
+    profile = HARDWARE_PROFILES["gtx-low"]
+    plan = plan_downloads(profile, include_offline=False, no_llm=True)
+    assert [item["id"] for item in plan["asr_models"]] == ["whisper-small"]
+    assert plan["llm_models"] == [] and not plan["need_llama_server"]
+    assert config.run_checks("gtx-low", live_only=True, no_llm=True) == 0
+    assert "ALL CHECKS PASSED." in capsys.readouterr().out
+    monkeypatch.setattr(config, "has_asr_model", lambda _: False)
+    assert config.run_checks("lite", no_llm=True) == 1
+    assert "ASR model missing" in capsys.readouterr().out
 
 
 def test_select_llama_release_assets_and_prerelease_list_scan() -> None:

@@ -113,6 +113,13 @@ h1 {
   color: var(--muted);
 }
 
+.online-notice {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #fcd58e;
+}
+
 select,
 input[type="text"],
 input[type="number"] {

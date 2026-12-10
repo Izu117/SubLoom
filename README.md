@@ -4,15 +4,14 @@
 
 # SubLoom
 
-**100% Local AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → 11 Global Languages)**
-*Tuned automatically for both NVIDIA GTX (Vulkan) and NVIDIA RTX (CUDA) GPUs*
+**AI Subtitles & Real-Time Browser Overlay (JA / KO / ZH / EN → 11 Global Languages)**
+*Windows tray launcher, offline NVIDIA GPU mode, and Lite mode for no-GPU laptops*
 
 [![CI](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/SubLoom/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Izu117/SubLoom?color=2563eb)](https://github.com/Izu117/SubLoom/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#quick-start-windows-10--11)
 [![GPU: GTX & RTX](https://img.shields.io/badge/GPU-GTX%20Vulkan%20%7C%20RTX%20CUDA-76B900?logo=nvidia&logoColor=white)](#gpu-hardware-tiers-gtx-vs-rtx)
-[![Privacy: 100% Local](https://img.shields.io/badge/Privacy-100%25%20Local-16a34a)](#features)
 
 [Demo](#live-youtube-demo) • [Features](#features) • [Benchmarks](#benchmarks--comparison) • [GPU Tiers](#gpu-hardware-tiers-gtx-vs-rtx) • [Quick Start](#quick-start-windows-10--11) • [Web Console](#3-local-web-console-http1270018766) • [Architecture](#architecture) • [Contributing](#contributing)
 
@@ -20,7 +19,7 @@
 
 <img src="docs/preview-live.png" alt="SubLoom Live Browser Overlay and Extension Popup Preview" width="100%" />
 
-*No cloud API keys, no subscriptions, no data leaves your machine.*
+*Choose local translation, key-free Google Translate, or your own OpenAI-compatible API.*
 
 </div>
 
@@ -41,13 +40,13 @@
 ## Features
 
 - **4 Source Languages → 11 Global Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), English (`en`), or `auto` detection → **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **French (`fr`)**, **German (`de`)**, **Portuguese (`pt`)**, **Indonesian (`id`)**, **Thai (`th`)**, **Japanese (`ja`)**, **Korean (`ko`)**, and **Chinese (`zh`)**.
-- **Two Modes in One Repo:**
-  1. **Real-Time Browser Overlay (`Extension/` + `Live-Sub.bat`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, fullscreen-safe Top-Layer Popover rendering, and automatic session transcript recording with 1-click **Export `.srt`** (target-only or bilingual) right on the popup.
+- **Two Modes in One Repo**
+  1. **Real-Time Browser Overlay (`Extension/` + `SubLoomTray.exe`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, fullscreen-safe Top-Layer Popover rendering, and automatic session transcript recording with 1-click **Export `.srt`** (target-only or bilingual) right on the popup.
   2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` (and optional `.bilingual.srt` via `--bilingual` / `-Bilingual`) files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
 - **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
   - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
   - Automatically installs PyTorch `cu128` for Blackwell RTX 50xx (`sm_120`, including 8–12 GB models like RTX 5060/5070), `cu124` for GTX 10xx–RTX 40xx, and CPU fallback when no NVIDIA GPU is detected.
-  - Automatically downloads matching `ffmpeg.exe`, `llama-server.exe` (**Vulkan** for GTX, **CUDA** for RTX, **CPU** fallback), ASR models, and quantized GGUF translation models with retry & progress output.
+  - Full setup downloads matching `ffmpeg.exe`, `llama-server.exe`, ASR models, and quantized GGUF models. Lite downloads FFmpeg and Whisper small (~500 MB for the model, plus Python dependencies).
 
 ---
 
@@ -97,44 +96,46 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 
 ## Quick Start (Windows 10 / 11)
 
-### 1. 1-Click Setup (Auto-Detects Your GPU & Downloads Models)
+### 1. Install SubLoom v1.3.0
 
-- **1-Click (Recommended):** Double-click **`Install.bat`** inside the repository folder, pick **Full Install** or **Live-Only Install**, and follow the GPU profile prompt.
-- **PowerShell CLI (Optional):**
+Extract **`SubLoom-v1.3.0-Windows.zip`** from Releases, then double-click **`Install.bat`**. Setup provisions Python 3.11 locally with portable `uv`. Choose the recommended profile or select **Lite** for CPU Whisper int8 and Free Google Translate.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup.ps1
-```
+After setup, double-click **`SubLoomTray.exe`** to run the live server in the background without a console window. Double-click its notification-area icon to open the Web Console at `http://127.0.0.1:8766`. Right-click to switch translators, restart the server, inspect the log, or quit.
 
-Optional flags (also accepted by `Install.bat`, e.g. `Install.bat -Profile gtx-low -LiveOnly`):
-- Force a specific tier: `.\setup.ps1 -Profile gtx-low` (or `gtx-8gb`, `rtx-mid`, `rtx-high`)
-- Live-only install (smaller download, skips offline 14B/large ASR models): `.\setup.ps1 -LiveOnly`
-- Preview what will be downloaded without downloading anything:
-  ```powershell
-  Engine\venv\Scripts\python.exe -X utf8 -m Engine.downloader --profile auto --dry-run
-  ```
+Lite covers live audio, browser captions, and quick text translation. Its Google backend sends transcript text to Google over the internet and uses zero VRAM for translation. Offline file translation requires a full installation with local models. The free Google endpoints can rate-limit requests.
 
-Everything is downloaded self-contained into `Engine\bin\`, `Engine\llama\`, and `Models\`.
+PowerShell options include `./setup.ps1 -Lite`, `./setup.ps1 -Profile auto`, and `./setup.ps1 -Profile rtx-mid -LiveOnly`.
 
 ---
 
 ### 2. Live Browser Subtitles (Chrome / Edge)
 
-1. Double-click **`Live-Sub.bat`** (or run `.\Live-Sub.ps1 -Port 8766`). Wait until `[live-server] Ready!` appears.
-2. Open **`chrome://extensions`** (Chrome) or **`edge://extensions`** (Edge).
-3. Turn on **Developer mode** → click **Load unpacked** → select the **`Extension`** folder inside this repository.
-4. Open any video tab (YouTube, Bilibili, Anime/Drama sites, HTML5 players), click the **SubLoom Live** icon, pick **Source** (`Auto / JA / KO / ZH / EN`) and **Translate to** (`EN / VI / ES / FR / DE / PT / ID / TH / JA / KO / ZH`), and click **Start live subtitles on this tab**.
-5. After watching (or while live), reopen the **SubLoom Live** popup, choose **Target (`.srt`)** or **Bilingual (`.srt`)**, and click **Export `.srt`** to download the recorded session transcript.
+1. Open `chrome://extensions` in Chrome or `edge://extensions` in Edge.
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and select the extracted **`Extension`** folder.
+
+With the tray running, open a video, click **SubLoom Live**, pick a language pair and translator, then click **Start live subtitles on this tab**. Use **Export `.srt`** to save the session transcript.
 
 ---
 
 ### 3. Local Web Console (`http://127.0.0.1:8766`)
 
-Whenever **`Live-Sub.bat`** is running, open **[http://127.0.0.1:8766](http://127.0.0.1:8766)** in your browser for a lightweight, zero-cloud local dashboard:
+Open the Web Console at **[http://127.0.0.1:8766](http://127.0.0.1:8766)** while the live server is running.
 
 - **Live GPU & VRAM Telemetry:** Real-time GPU model, active hardware profile (`GTX Vulkan` / `RTX CUDA` / `CPU`), VRAM usage bar, loaded ASR/LLM models, GPU offload layers, and uptime.
 - **Active Browser Sessions:** Monitor connected extension tabs, language pairs, cue counts, and last translation latency (`ms`), plus an expandable **Quick LLM Test** box.
 - **Drag-and-Drop Offline Translation:** Drop any video (`.mp4`, `.mkv`, `.mov`, `.avi`, `.wmv`, `.ts`, `.webm`) or subtitle (`.srt`, `.vtt`, `.ass`, `.ssa`) file, pick any of the 11 target languages (with optional **Fast mode**, **Bilingual `.bilingual.srt`**, or **Soft-sub `.mkv`**), watch live pipeline logs, cancel running jobs, and download finished `.srt` / `audit_report.json` outputs directly.
+
+### Custom OpenAI-compatible endpoint
+
+Quit the tray first to free its default port, then start the live server with your provider's base URL and model name. Ollama commonly uses port `11434` and LM Studio uses `1234`. The extension's **Auto (Server default)** uses the configured endpoint.
+
+```powershell
+.\Live-Sub.ps1 -LlmUrl http://127.0.0.1:11434 -LlmModel qwen2.5:3b
+# Equivalent Python CLI flags: --llm-url http://127.0.0.1:11434 --llm-model qwen2.5:3b
+```
+
+If the endpoint requires a bearer key, set `SUBLOOM_LLM_API_KEY` before starting SubLoom. Translation sends transcript text to the endpoint you configure. Use `-Translator local` to require local models or `-Translator google` to start without llama-server.
 
 ---
 
@@ -176,7 +177,7 @@ flowchart LR
         Worklet --> WS
         WS --> VAD["Silero VAD + Draft Stabilizer"]
         VAD --> LiveASR["Live ASR (Whisper int8 / Qwen3-0.6B)"]
-        LiveASR --> LiveLLM["Local llama-server (Vulkan / CUDA)"]
+        LiveASR --> LiveLLM["Local llama-server, Google Translate, or compatible API"]
         WS -->|Fast-path CC| LiveLLM
         LiveLLM --> Overlay["Top-Layer Popover Overlay"]
     end
@@ -213,6 +214,11 @@ SubLoom/
 │   ├── live_server.py      # Loopback FastAPI + WebSocket server & Web UI (127.0.0.1:8766)
 │   └── web/                # Lightweight 100% local admin Web Console (HTML/CSS/JS)
 ├── Extension/              # Chrome / Edge Manifest V3 Live Overlay Extension (+ icons/)
+├── tray/                   # Windows tray launcher source
+│   ├── SubLoomTray.cs
+│   ├── Build-SubLoomTray.ps1
+│   └── SubLoom.ico
+├── SubLoomTray.exe         # Built Windows tray launcher
 ├── docs/                   # Brand logo, live YouTube demo GIF, UI preview & 1280x640 social preview
 ├── .github/                # Windows CI workflow & structured Issue templates
 ├── tests/                  # Unit tests (pytest + Node.js Extension tests)

@@ -1,4 +1,4 @@
-"""Single-line contextual live translator for JA / KO / ZH / EN -> 11 global languages (100% local & SFW)."""
+"""Single-line live translator for JA / KO / ZH / EN -> 11 global languages."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from Engine.asr_guards import (
     primary_language,
     strip_invisible_unicode,
 )
-from Engine.llm import IncompleteResponse
+from Engine.llm import GoogleFreeTranslator, IncompleteResponse
 from Engine.srt_utils import clean_source_text
 from Engine.translate import (
     JsonChatClient,
@@ -29,6 +29,7 @@ from Engine.translate import (
 
 VALID_SOURCE_LANGS = SOURCE_LANGS
 VALID_TARGET_LANGS = TARGET_LANGS
+VALID_TRANSLATOR_BACKENDS = ("local", "google", "openai")
 
 LIVE_TRANSLATION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -95,15 +96,21 @@ class LiveTranslator:
 
     def __init__(
         self,
-        client: JsonChatClient,
+        client: JsonChatClient | None = None,
         *,
+        google_client: GoogleFreeTranslator | None = None,
+        translator_backend: str = "local",
         source_lang: str = "auto",
         target_lang: str = "en",
         pronouns: str = "",
         glossary_path: Path | None = None,
         history_size: int = 5,
     ) -> None:
+        if translator_backend not in VALID_TRANSLATOR_BACKENDS:
+            raise ValueError(f"Unsupported translator backend: {translator_backend}")
         self.client = client
+        self.google_client = google_client
+        self.translator_backend = translator_backend
         self.source_lang, self.target_lang = normalize_routing(
             source_lang=source_lang, target_lang=target_lang
         )
@@ -126,17 +133,22 @@ class LiveTranslator:
         target_lang: str | None = None,
         mode: str | None = None,
         pronouns: str | None = None,
+        translator_backend: str | None = None,
     ) -> None:
         with self._lock:
+            if translator_backend is not None and translator_backend not in VALID_TRANSLATOR_BACKENDS:
+                raise ValueError(f"Unsupported translator backend: {translator_backend}")
             prev_tgt = self.target_lang
+            prev_backend = self.translator_backend
+            if translator_backend is not None:
+                self.translator_backend = translator_backend
             if source_lang is not None or target_lang is not None or mode is not None:
                 eff_src = source_lang if source_lang is not None else (None if mode else self.source_lang)
                 eff_tgt = target_lang if target_lang is not None else (None if mode else self.target_lang)
                 self.source_lang, self.target_lang = normalize_routing(
                     source_lang=eff_src, target_lang=eff_tgt, mode=mode
                 )
-            if self.target_lang != prev_tgt:
-                # Clear prior-language history immediately so switching target_lang never leaks the old language.
+            if self.target_lang != prev_tgt or self.translator_backend != prev_backend:
                 self._gen += 1
                 self.history.clear()
             if pronouns is not None:
@@ -170,8 +182,14 @@ class LiveTranslator:
         source_lang_override: str | None = None,
         target_lang_override: str | None = None,
         pronouns_override: str | None = None,
+        expected_backend: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
+            backend = self.translator_backend
+            if backend == "google" and self.google_client is None:
+                self.google_client = GoogleFreeTranslator()
+            google_client = self.google_client
+            client = self.client
             call_gen = self._gen
             src_pref, tgt_lang = normalize_routing(
                 source_lang=source_lang_override if source_lang_override is not None else self.source_lang,
@@ -196,29 +214,36 @@ class LiveTranslator:
             resolved_lang = src_pref
 
         cleaned = self.clean_source(text, resolved_lang)
-        if not cleaned:
-            return {
-                "src": "",
-                "text": "",
-                "lang": resolved_lang,
-                "target_lang": tgt_lang,
-                "llm_ms": 0,
-            }
 
-        if resolved_lang == tgt_lang:
-            with self._lock:
-                if call_gen == self._gen:
-                    entry = {"src": cleaned, "out": cleaned}
-                    if speaker:
-                        entry["speaker"] = speaker
-                    self.history.append(entry)
+        def result(out_text: str, llm_ms: int = 0) -> dict[str, Any]:
+            if out_text:
+                with self._lock:
+                    if call_gen == self._gen:
+                        entry = {"src": cleaned, "out": out_text}
+                        if speaker:
+                            entry["speaker"] = speaker
+                        self.history.append(entry)
             return {
                 "src": cleaned,
-                "text": cleaned,
+                "text": out_text,
                 "lang": resolved_lang,
                 "target_lang": tgt_lang,
-                "llm_ms": 0,
+                "llm_ms": llm_ms,
             }
+
+        if expected_backend is not None and backend != expected_backend:
+            return result("")
+        if not cleaned or resolved_lang == tgt_lang:
+            return result(cleaned)
+
+        if backend == "google" and google_client is not None:
+            t0 = time.perf_counter()
+            translated = google_client.translate(cleaned, src_lang=resolved_lang, tgt_lang=tgt_lang)
+            return result(strip_invisible_unicode(translated).strip(), round((time.perf_counter() - t0) * 1000))
+        if client is None:
+            raise RuntimeError(
+                "Local/OpenAI LLM client is not loaded; switch to Google Translate (No-GPU) mode or start with a local model."
+            )
 
         system_prompt = _build_live_prompt(resolved_lang, tgt_lang)
         payload: dict[str, Any] = {
@@ -239,7 +264,7 @@ class LiveTranslator:
         out_text = ""
         for attempt in range(2):
             try:
-                res = self.client.ask_json(
+                res = client.ask_json(
                     system_prompt,
                     payload,
                     LIVE_TRANSLATION_SCHEMA,
@@ -265,7 +290,7 @@ class LiveTranslator:
                 "current": cleaned,
             }
             try:
-                retry_res = self.client.ask_json(
+                retry_res = client.ask_json(
                     system_prompt,
                     retry_payload,
                     LIVE_TRANSLATION_SCHEMA,
@@ -280,18 +305,4 @@ class LiveTranslator:
             if out_text and check_target_script_residue(out_text, tgt_lang, source_lang=resolved_lang) is not None:
                 out_text = ""
 
-        llm_ms = int(round((time.perf_counter() - t0) * 1000))
-        if out_text:
-            with self._lock:
-                if call_gen == self._gen:
-                    entry = {"src": cleaned, "out": out_text}
-                    if speaker:
-                        entry["speaker"] = speaker
-                    self.history.append(entry)
-        return {
-            "src": cleaned,
-            "text": out_text,
-            "lang": resolved_lang,
-            "target_lang": tgt_lang,
-            "llm_ms": llm_ms,
-        }
+        return result(out_text, round((time.perf_counter() - t0) * 1000))

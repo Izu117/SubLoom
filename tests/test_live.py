@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from http.client import IncompleteRead
+from io import BytesIO
+import json
 from pathlib import Path
 import threading
 import time
+import traceback
 from typing import Any
-from urllib.parse import quote
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, quote, urlsplit
+from urllib.request import ProxyHandler
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
 from Engine.live_draft import HypothesisBuffer
-from Engine.live_server import ServerRuntimeInfo, compute_safe_gpu_layers, create_app
-from Engine.live_translator import LiveTranslator, VALID_TARGET_LANGS, normalize_routing
-from Engine.live_vad import StreamingSpeechSegmenter
+from Engine import live_server, llm
+from Engine.hardware import GpuInfo
+from Engine.live_server import ServerRuntimeInfo, build_runtime_app, compute_safe_gpu_layers, create_app
+from Engine.live_translator import LIVE_TRANSLATION_SCHEMA, LiveTranslator, VALID_TARGET_LANGS, normalize_routing
+from Engine.live_vad import SpeechSegment, StreamingSpeechSegmenter
+from Engine.llm import GoogleFreeTranslator, IncompleteResponse, OpenAICompatibleChat
 from Engine.offline_jobs import OfflineJob, OfflineJobManager, sanitize_upload_filename
 
 
@@ -137,6 +146,468 @@ def test_live_translator_rejects_untranslated_cjk_residue() -> None:
 class _MockAsr:
     def transcribe(self, audio_f32: np.ndarray, source_lang: str) -> tuple[str, str, int]:
         return "ありがとうございます", "ja", 42
+
+
+class _MockGoogle:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+
+    def translate(self, text: str, *, src_lang: str, tgt_lang: str) -> str:
+        self.calls.append((text, src_lang, tgt_lang))
+        return "  Thank\u200b you.  "
+
+
+def _json_response(data: Any) -> BytesIO:
+    return BytesIO(json.dumps(data).encode("utf-8"))
+
+
+class _TruncatedResponse(BytesIO):
+    def read(self, *args):
+        raise IncompleteRead(b'{"partial":', 10)
+
+
+@pytest.mark.parametrize("lang", VALID_TARGET_LANGS)
+def test_google_free_translator_segments_and_language_codes(monkeypatch, lang) -> None:
+    def open_response(url, *, timeout):
+        parts = urlsplit(url)
+        assert parts.netloc == "translate.googleapis.com"
+        assert parts.path == "/translate_a/single"
+        assert parse_qs(parts.query) == {
+            "client": ["gtx"], "sl": ["zh-CN"], "tl": ["zh-CN" if lang == "zh" else lang],
+            "dt": ["t"], "q": ["你好 & 再見"],
+        }
+        assert timeout == 6
+        return _json_response([[[' Hello! ', '你好'], [None], ['Goodbye.', '再見']], None, 'zh-CN'])
+
+    monkeypatch.setattr(llm, "urlopen", open_response)
+    assert GoogleFreeTranslator().translate("你好 & 再見", src_lang="zh", tgt_lang=lang) == "Hello! Goodbye."
+
+
+@pytest.mark.parametrize(("error", "fallback"), [
+    (429, [["Hello!", "ja"]]),
+    (503, {"sentences": [{"trans": "Hello!"}]}),
+    (None, ["Hello!"]),
+    ("incomplete", ["Hello!"]),
+])
+def test_google_free_translator_fallback(monkeypatch, error, fallback) -> None:
+    calls = []
+
+    def open_response(url, *, timeout):
+        calls.append(urlsplit(url).netloc)
+        assert timeout == 6
+        if len(calls) == 1:
+            if error is None:
+                raise URLError("offline")
+            if error == "incomplete":
+                return _TruncatedResponse()
+            raise HTTPError(url, error, "try again", {}, BytesIO())
+        assert urlsplit(url).path == "/translate_a/t"
+        assert parse_qs(urlsplit(url).query) == {
+            "client": ["dict-chrome-ex"], "sl": ["auto"], "tl": ["en"], "q": ["こんにちは"],
+        }
+        return _json_response(fallback)
+
+    monkeypatch.setattr(llm, "urlopen", open_response)
+    monkeypatch.setattr(llm.time, "sleep", calls.append)
+    assert GoogleFreeTranslator().translate("こんにちは", src_lang="auto", tgt_lang="en") == "Hello!"
+    assert calls == ["translate.googleapis.com", 0.35, "clients5.google.com"]
+
+
+@pytest.mark.parametrize(("error", "count"), [(403, 1), (429, 2), (500, 2)])
+def test_google_free_translator_failure_is_concise(monkeypatch, error, count) -> None:
+    attempts = []
+
+    def fail(url, *, timeout):
+        attempts.append(url)
+        raise HTTPError(url, error, "provider detail", {}, BytesIO())
+
+    monkeypatch.setattr(llm, "urlopen", fail)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match=rf"^Google Translate .+ \(HTTP {error}\)\.$"):
+        GoogleFreeTranslator().translate("Hello", src_lang="en", tgt_lang="de")
+    assert len(attempts) == count
+
+
+def test_google_free_translator_rejects_empty_response(monkeypatch) -> None:
+    monkeypatch.setattr(llm, "urlopen", lambda url, timeout: _json_response([[[], [None], ["  "]]]))
+    with pytest.raises(RuntimeError, match="no translation"):
+        GoogleFreeTranslator().translate("Hello", src_lang="en", tgt_lang="de")
+
+
+@pytest.mark.parametrize("url", ["file:///temp", "ftp://example.test", "localhost:1234", "https:///v1",
+                                 "http://user:key@localhost", "https://example.test/?secret=value"])
+def test_openai_compatible_rejects_invalid_base_urls(url) -> None:
+    with pytest.raises(ValueError, match="LLM URL"):
+        OpenAICompatibleChat(url)
+
+
+@pytest.mark.parametrize(("url", "endpoint", "online"), [
+    ("http://127.0.0.1:11434", "http://127.0.0.1:11434/v1/chat/completions", False),
+    ("http://localhost:1234/v1/", "http://localhost:1234/v1/chat/completions", False),
+    ("http://[::1]:1234/v1", "http://[::1]:1234/v1/chat/completions", False),
+    ("https://api.example.test/subloom", "https://api.example.test/subloom/v1/chat/completions", True),
+    ("http://v1", "http://v1/v1/chat/completions", True),
+])
+def test_openai_compatible_endpoint_and_proxy_routing(monkeypatch, url, endpoint, online) -> None:
+    handlers = []
+
+    def build(*args):
+        handlers.extend(args)
+        return object()
+
+    monkeypatch.setattr(llm, "build_opener", build)
+    chat = OpenAICompatibleChat(url)
+    assert chat.endpoint == endpoint
+    assert chat.online is online
+    if online:
+        assert handlers == []
+    else:
+        assert len(handlers) == 1 and isinstance(handlers[0], ProxyHandler)
+        assert handlers[0].proxies == {}
+
+
+@pytest.mark.parametrize("rejection", [400, 422])
+@pytest.mark.parametrize("content", [
+    '```json\n{"text":"Hello"}\n```',
+    'Here is the result: {"text":"Hello"}\nEnd of response.',
+])
+def test_openai_compatible_strict_schema_fallback_and_bearer(monkeypatch, rejection, content) -> None:
+    chat = OpenAICompatibleChat("http://localhost:1234/v1/", api_key="test-key", model="test-model")
+    payloads = []
+
+    def open_response(request, *, timeout):
+        assert request.full_url == "http://localhost:1234/v1/chat/completions"
+        assert request.get_header("Authorization") == "Bearer test-key"
+        assert timeout == 30
+        payloads.append(json.loads(request.data))
+        if len(payloads) == 1:
+            raise HTTPError(request.full_url, rejection, "unsupported schema", {}, BytesIO())
+        return _json_response({"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(chat.opener, "open", open_response)
+    assert chat.ask_json("Translate", {"current": "こんにちは"}, LIVE_TRANSLATION_SCHEMA, tokens=90) == {"text": "Hello"}
+    assert payloads[0]["response_format"]["json_schema"] == {
+        "name": "result", "strict": True, "schema": LIVE_TRANSLATION_SCHEMA,
+    }
+    assert payloads[0]["model"] == "test-model"
+    assert payloads[0]["max_tokens"] == 90
+    assert payloads[1] == {name: value for name, value in payloads[0].items() if name != "response_format"}
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_openai_compatible_http_failure_does_not_retry_or_leak_key(monkeypatch, status) -> None:
+    api_key = "test-api-key"
+    chat = OpenAICompatibleChat("https://api.example.test", api_key=api_key)
+    payloads = []
+
+    def reject(request, *, timeout):
+        payloads.append(json.loads(request.data))
+        raise HTTPError(request.full_url, status, api_key, {}, BytesIO(api_key.encode()))
+
+    monkeypatch.setattr(chat.opener, "open", reject)
+    with pytest.raises(RuntimeError, match=rf"^OpenAI-compatible API failed \(HTTP {status}\)\.$") as error:
+        chat.ask_json("Translate", "Bonjour", LIVE_TRANSLATION_SCHEMA)
+    assert len(payloads) == 1 and "response_format" in payloads[0]
+    assert api_key not in "".join(traceback.format_exception(error.value))
+
+
+def test_openai_compatible_truncated_http_response(monkeypatch) -> None:
+    chat = OpenAICompatibleChat("https://api.example.test")
+    monkeypatch.setattr(chat.opener, "open", lambda request, timeout: _TruncatedResponse())
+    with pytest.raises(RuntimeError, match=r"^OpenAI-compatible API unavailable\.$"):
+        chat.ask_json("Translate", "Bonjour", LIVE_TRANSLATION_SCHEMA)
+
+
+@pytest.mark.parametrize(("finish_reason", "content", "error"), [
+    ("stop", '{"text":"Hello"}', None),
+    ("stop", '```json\n{"text":"Hello"}\n```', None),
+    ("stop", '```\n{"text":"Hello"}\n```', None),
+    ("stop", '```json {"text":"Hello"}```', None),
+    ("stop", '```{"text":"Hello"}```', None),
+    ("length", '{"text":"Hello"}', "max_tokens"),
+    ("stop", "[]", "Expected a JSON object"),
+    ("stop", "malformed", "invalid JSON content"),
+    ("stop", 'Preamble {malformed}', "invalid JSON content"),
+])
+def test_openai_compatible_default_model_and_response_validation(monkeypatch, finish_reason, content, error) -> None:
+    chat = OpenAICompatibleChat("https://api.example.test")
+
+    def open_response(request, *, timeout):
+        payload = json.loads(request.data)
+        assert payload["model"] == "default"
+        assert "response_format" in payload
+        assert not request.has_header("Authorization")
+        return _json_response({"choices": [{"finish_reason": finish_reason, "message": {"content": content}}]})
+
+    monkeypatch.setattr(chat.opener, "open", open_response)
+    if error:
+        with pytest.raises(IncompleteResponse, match=error):
+            chat.ask_json("Translate", "Bonjour", LIVE_TRANSLATION_SCHEMA)
+    else:
+        assert chat.ask_json("Translate", "Bonjour", LIVE_TRANSLATION_SCHEMA) == {"text": "Hello"}
+
+
+def test_live_translator_switches_backends_and_keeps_speaker_history(monkeypatch) -> None:
+    llm_client = _MockLiveLLM(lambda _: {"text": "Local reply."})
+    google = _MockGoogle()
+    monkeypatch.setattr("Engine.live_translator.GoogleFreeTranslator", lambda: google)
+    translator = LiveTranslator(llm_client)
+    assert translator.translate("ありがとう")["text"] == "Local reply."
+
+    translator.configure(translator_backend="google")
+    assert not translator.history
+    assert translator.translate("ありがとう", expected_backend="local")["text"] == ""
+    assert google.calls == []
+    assert translator.translate("  ありがとう  ", speaker="s1")["text"] == "Thank you."
+    assert google.calls == [("ありがとう", "ja", "en")]
+    assert list(translator.history) == [{"src": "ありがとう", "out": "Thank you.", "speaker": "s1"}]
+    assert translator.translate("Hello there!")["llm_ms"] == 0
+    assert len(google.calls) == 1
+
+    translator.configure(translator_backend="local")
+    assert translator.translate("ありがとう")["text"] == "Local reply."
+    assert llm_client.calls[-1]["user"]["previous_context"] == []
+    with pytest.raises(ValueError, match="Unsupported translator backend"):
+        translator.configure(translator_backend="invalid")
+    assert translator.translator_backend == "local"
+
+    for backend in ("local", "openai"):
+        with pytest.raises(RuntimeError, match="Local/OpenAI LLM client is not loaded"):
+            LiveTranslator(translator_backend=backend).translate("ありがとう")
+
+
+def test_google_only_server_health_text_and_ws(monkeypatch) -> None:
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    google = _MockGoogle()
+    app = create_app(_MockAsr(), default_translator="google", google_client=google)
+    assert app.state.llm_client is None
+    with TestClient(app) as client:
+        health = client.get("/health").json()
+        assert health["status"] == "ok"
+        assert health["translator_backend"] == "google"
+        assert health["available_translators"] == ["google"]
+        assert health["online_translation"] is True
+        cue = {"text": "ありがとう", "source_lang": "ja", "target_lang": "en"}
+        for backend in ("auto", "google"):
+            result = client.post("/api/translate-text", json={**cue, "translator_backend": backend})
+            assert result.status_code == 200
+            assert result.json()["text"] == "Thank you."
+        assert client.post("/api/translate-text", json={**cue, "translator_backend": "typo"}).status_code == 400
+        unavailable = client.post("/api/translate-text", json={**cue, "translator_backend": "local"})
+        assert unavailable.status_code == 503
+        assert "unavailable" in unavailable.json()["detail"]
+
+        with client.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["translator_backend"] == "google"
+            ws.send_json({"type": "config", "translator_backend": "local", "target_lang": "vi"})
+            error = ws.receive_json()
+            assert error["type"] == "error" and error["code"] == "translator_unavailable"
+            ws.send_json({"type": "config", "translator_backend": "auto"})
+            configured = ws.receive_json()
+            assert configured["translator_backend"] == "google"
+            assert configured["target_lang"] == "en"
+            ws.send_json({"type": "cc", "text": cue["text"], "lang": "ja"})
+            subtitle = ws.receive_json()
+            assert subtitle["type"] == "subtitle" and subtitle["text"] == "Thank you."
+    assert google.calls == [("ありがとう", "ja", "en")] * 3
+
+
+def test_ws_live_rejects_unavailable_local_and_blocks_online_leak(monkeypatch) -> None:
+    google = _MockGoogle()
+    monkeypatch.setattr(GoogleFreeTranslator, "translate", lambda _, *args, **kwargs: google.translate(*args, **kwargs))
+    app = create_app(_MockAsr(), default_translator="google")
+    segmenter_calls = []
+
+    class Segmenter:
+        def __init__(self, *, threshold):
+            self.threshold = threshold
+
+        def reset(self):
+            segmenter_calls.append("reset")
+
+        def push(self, pcm):
+            segmenter_calls.append("push")
+            return [SpeechSegment(pcm, duration_sec=0.5)]
+
+        def flush(self):
+            segmenter_calls.append("flush")
+            return []
+
+    monkeypatch.setattr(live_server, "StreamingSpeechSegmenter", Segmenter)
+    translation_waiting = threading.Event()
+    run_on_gpu = live_server._run_on_gpu
+
+    async def observe_translation_wait(lock, *args, **kwargs):
+        if lock is app.state.llm_lock:
+            translation_waiting.set()
+        return await run_on_gpu(lock, *args, **kwargs)
+
+    monkeypatch.setattr(live_server, "_run_on_gpu", observe_translation_wait)
+
+    with TestClient(app) as client, client.websocket_connect("/ws/live") as ws:
+        assert ws.receive_json()["available_translators"] == ["google"]
+        client.portal.call(app.state.llm_lock.acquire)
+        try:
+            ws.send_json({"type": "cc", "text": "こんにちは", "lang": "ja"})
+            assert translation_waiting.wait(timeout=2)
+            ws.send_json({"type": "cc", "text": "さようなら", "lang": "ja"})
+            ws.send_json({"type": "config", "translator_backend": "local"})
+            assert ws.receive_json() == {
+                "type": "error",
+                "code": "translator_unavailable",
+                "message": "Translator 'local' is not available on this server (available: google).",
+            }
+
+            ws.send_json({"type": "config", "drafts": False})
+            assert ws.receive_json()["state"] == "configured"
+            ws.send_json({"type": "cc", "text": "おはようございます", "lang": "ja"})
+            ws.send_bytes(b"\x00\x00")
+            ws.send_json({"type": "flush"})
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "status", "state": "pong"}
+            assert segmenter_calls == ["reset"]
+            assert google.calls == []
+        finally:
+            client.portal.call(app.state.llm_lock.release)
+
+        ws.send_json({"type": "config", "translator_backend": "google"})
+        configured = ws.receive_json()
+        assert configured["state"] == "configured" and configured["translator_backend"] == "google"
+        ws.send_json({"type": "cc", "text": "ありがとう", "lang": "ja"})
+        subtitle = ws.receive_json()
+        assert subtitle["type"] == "subtitle" and subtitle["text"] == "Thank you."
+
+    assert google.calls == [("ありがとう", "ja", "en")]
+
+
+def test_live_server_ws_backend_hot_switch(monkeypatch) -> None:
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    client = _MockLiveLLM(lambda _: {"text": "Local reply."})
+    google = _MockGoogle()
+    with TestClient(create_app(_MockAsr(), client, google_client=google)) as http:
+        with http.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["available_translators"] == ["local", "google"]
+            for requested, effective, output in [
+                ("google", "google", "Thank you."), ("auto", "local", "Local reply."),
+            ]:
+                ws.send_json({"type": "config", "translator_backend": requested})
+                assert ws.receive_json()["translator_backend"] == effective
+                ws.send_json({"type": "cc", "text": "ありがとう", "lang": "ja"})
+                assert ws.receive_json()["text"] == output
+    assert len(client.calls) == len(google.calls) == 1
+
+
+@pytest.mark.parametrize("first_asr_text", ["ありがとうございます", ""])
+def test_live_server_ws_recovers_after_failed_or_empty_segment(monkeypatch, first_asr_text) -> None:
+    class Segmenter:
+        def __init__(self, *, threshold):
+            self.threshold = threshold
+
+        def push(self, pcm):
+            return [SpeechSegment(pcm, duration_sec=0.5)]
+
+    transcripts = iter([first_asr_text, "こんにちは"])
+    google_hosts = []
+
+    def open_response(url, *, timeout):
+        google_hosts.append(urlsplit(url).netloc)
+        if first_asr_text and len(google_hosts) <= 2:
+            return _TruncatedResponse()
+        return _json_response([[["Hello", "こんにちは"]]])
+
+    asr = _MockAsr()
+    monkeypatch.setattr(asr, "transcribe", lambda pcm, source_lang: (next(transcripts), "ja", 42))
+    monkeypatch.setattr(live_server, "StreamingSpeechSegmenter", Segmenter)
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    monkeypatch.setattr(llm, "urlopen", open_response)
+    monkeypatch.setattr(llm.time, "sleep", lambda _: None)
+
+    with TestClient(create_app(asr, default_translator="google")) as http:
+        with http.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"type": "config", "drafts": False})
+            assert ws.receive_json()["state"] == "configured"
+            ws.send_bytes(b"\x00\x00")
+            assert ws.receive_json() == {"type": "status", "state": "processing"}
+            if first_asr_text:
+                assert ws.receive_json() == {"type": "error", "message": "Google Translate unavailable."}
+                assert http.get("/api/status").json()["sessions"][0]["state"] == "listening"
+                assert google_hosts == ["translate.googleapis.com", "clients5.google.com"]
+            else:
+                assert ws.receive_json() == {"type": "status", "state": "listening"}
+                assert http.get("/api/status").json()["sessions"][0]["state"] == "listening"
+            ws.send_bytes(b"\x00\x00")
+            if first_asr_text:
+                assert ws.receive_json() == {"type": "status", "state": "listening"}
+            assert ws.receive_json() == {"type": "status", "state": "processing"}
+            subtitle = ws.receive_json()
+            assert subtitle["type"] == "subtitle" and subtitle["text"] == "Hello"
+            assert ws.receive_json() == {"type": "status", "state": "listening"}
+            session = http.get("/api/status").json()["sessions"][0]
+            assert session["state"] == "listening" and session["cues"] == 1
+
+
+@pytest.mark.parametrize("translator", ["local", "google"])
+def test_build_runtime_app_rejects_conflicting_llm_url_and_translator(translator) -> None:
+    with pytest.raises(ValueError, match=f"--llm-url cannot be combined with --translator {translator}"):
+        build_runtime_app(translator=translator, llm_url="http://127.0.0.1:11434")
+
+
+def test_runtime_backend_selection_and_asset_fallback(monkeypatch, tmp_path) -> None:
+    llama = tmp_path / "llama-server.exe"
+    gguf = tmp_path / "model.gguf"
+    mock_chat = _MockLiveLLM(lambda _: {"text": "Local reply."})
+    spawned = []
+
+    class Asr(_MockAsr):
+        def __init__(self, backend, *, device, torch_dtype, whisper_compute_type):
+            assert (backend, device, whisper_compute_type) == ("whisper-small", "cpu", "int8")
+
+        def load(self): pass
+        def warmup(self): pass
+        def unload(self): pass
+
+    @contextmanager
+    def launch(_log, *, model_path, **_kwargs):
+        spawned.append(model_path)
+        yield mock_chat
+
+    monkeypatch.setattr(live_server, "detect_gpu_info", lambda: GpuInfo("CPU", 0, 0, 0, False))
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    monkeypatch.setattr(live_server, "LiveAsrEngine", Asr)
+    monkeypatch.setattr(live_server, "configure_env", lambda: None)
+    monkeypatch.setattr(live_server, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(live_server, "resolve_llm_path", lambda _: gguf)
+    monkeypatch.setattr(live_server, "llama_server", launch)
+    monkeypatch.setattr(live_server, "LLAMA_SERVER", llama)
+    monkeypatch.setenv("SUBLOOM_LLM_API_KEY", "test-key")
+
+    with pytest.raises(FileNotFoundError, match="llama-server.exe"):
+        build_runtime_app(profile_name="gtx-low", translator="local")
+    with pytest.raises(ValueError, match="requires --llm-url"):
+        build_runtime_app(profile_name="gtx-low", translator="openai")
+    with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
+        assert http.get("/health").json()["translator_backend"] == "google"
+
+    llama.touch()
+    with pytest.raises(FileNotFoundError, match="model.gguf"):
+        build_runtime_app(profile_name="gtx-low", translator="local")
+    gguf.touch()
+    with TestClient(build_runtime_app(profile_name="lite")) as http:
+        assert http.get("/health").json()["translator_backend"] == "google"
+    with TestClient(build_runtime_app(profile_name="gtx-low", translator="google")) as http:
+        assert http.app.state.llm_client is None
+    with TestClient(build_runtime_app(profile_name="gtx-low", llm_url="https://api.example.test/v1", llm_model="demo")) as http:
+        health = http.get("/health").json()
+        assert health["status"] == "ok"
+        assert health["available_translators"] == ["openai", "google"]
+        assert health["translator_backend"] == "openai" and health["online_translation"] is True
+        assert health["gpu_layers"] == 0 and health["llm"] == "demo"
+        assert http.app.state.llm_client.api_key == "test-key"
+    assert spawned == []
+    with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
+        assert http.get("/health").json()["translator_backend"] == "local"
+    assert spawned == [gguf]
 
 
 def test_live_server_health_rest_and_ws_protocol() -> None:
@@ -484,6 +955,44 @@ def test_web_ui_assets_status_and_offline_jobs(tmp_path: Path) -> None:
             dl_bi = client.get(final_job["downloads"]["bilingual"])
             assert dl_bi.status_code == 200
             assert "こんにちは" in dl_bi.text
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(("profile", "has_binary", "expected_status"), [
+    ("lite", True, 503),
+    ("rtx-mid", False, 503),
+    ("rtx-mid", True, 202),
+])
+def test_offline_jobs_allowed_when_llama_server_present_in_google_mode(
+    monkeypatch, tmp_path, profile, has_binary, expected_status,
+) -> None:
+    llama = tmp_path / "llama-server.exe"
+    if has_binary:
+        llama.touch()
+    monkeypatch.setattr(live_server, "LLAMA_SERVER", llama)
+    info = ServerRuntimeInfo(profile, "mock-asr", "mock-llm", "hy-mt-7b", 0)
+    manager = OfflineJobManager(
+        upload_dir=tmp_path / "uploads",
+        output_dir=tmp_path / "out",
+        runner=lambda *_: {},
+    )
+    app = create_app(_MockAsr(), server_info=info, default_translator="google", job_manager=manager)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/offline/jobs",
+                headers={"X-Filename": "clip.srt"},
+                content=b"1\n00:00:00,000 --> 00:00:01,000\nsubtitle\n",
+            )
+
+        assert response.status_code == expected_status
+        if expected_status == 503:
+            assert "requires a full installation" in response.json()["detail"]
+            assert not manager.upload_dir.exists()
+        else:
+            assert response.json()["filename"] == "clip.srt"
+            assert response.json()["profile"] == profile
     finally:
         manager.shutdown()
 

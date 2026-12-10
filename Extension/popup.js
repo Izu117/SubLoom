@@ -1,8 +1,10 @@
 const DEFAULT_PORT = 8766;
+const LOCAL_UNAVAILABLE = "Local GPU LLM is unavailable on this server — select Auto or Google Translate.";
 
 const DEFAULT_SETTINGS = {
   source_lang: "auto",
   target_lang: "en",
+  translatorBackend: "auto",
   pronouns: "",
   vad_threshold: 0.35,
   showOriginal: true,
@@ -21,6 +23,8 @@ const el = {
   vramLine: document.getElementById("vramLine"),
   sourceLangSelect: document.getElementById("sourceLangSelect"),
   targetLangSelect: document.getElementById("targetLangSelect"),
+  translatorSelect: document.getElementById("translatorSelect"),
+  onlineNotice: document.getElementById("onlineNotice"),
   pronounsInput: document.getElementById("pronounsInput"),
   vadSelect: document.getElementById("vadSelect"),
   fontSizeRange: document.getElementById("fontSizeRange"),
@@ -41,6 +45,8 @@ const el = {
 };
 
 let serverOnline = false;
+let serverTranslator = null;
+let serverOnlineTranslation = false;
 let isRunning = false;
 let isBusy = false;
 let healthSeq = 0;
@@ -61,6 +67,7 @@ function readFormSettings() {
   return {
     source_lang: el.sourceLangSelect.value || "auto",
     target_lang: el.targetLangSelect.value || "en",
+    translatorBackend: el.translatorSelect.value || "auto",
     pronouns: el.pronounsInput.value.trim(),
     vad_threshold: Number(el.vadSelect.value),
     fontSize: Number(el.fontSizeRange.value),
@@ -77,6 +84,7 @@ function readFormSettings() {
 function applyFormSettings(s) {
   el.sourceLangSelect.value = s.source_lang || "auto";
   el.targetLangSelect.value = s.target_lang || "en";
+  el.translatorSelect.value = s.translatorBackend || "auto";
   el.pronounsInput.value = s.pronouns || "";
   el.vadSelect.value = String(s.vad_threshold ?? 0.35);
   el.fontSizeRange.value = String(s.fontSize ?? 24);
@@ -129,10 +137,41 @@ function renderButton() {
     el.toggleBtn.classList.remove("primary");
     el.toggleBtn.classList.add("stop");
   } else {
-    el.toggleBtn.disabled = !serverOnline;
+    el.toggleBtn.disabled = !serverOnline || Boolean(el.translatorSelect.selectedOptions[0]?.disabled);
     el.toggleBtn.textContent = "Start live subtitles on this tab";
     el.toggleBtn.classList.remove("stop");
     el.toggleBtn.classList.add("primary");
+  }
+}
+
+function renderTranslatorHealth(data) {
+  serverTranslator = data?.translator_backend || null;
+  serverOnlineTranslation = Boolean(data?.online_translation);
+  const local = el.translatorSelect.querySelector('[value="local"]');
+  local.disabled = Array.isArray(data?.available_translators) && !data.available_translators.includes("local");
+  local.textContent = local.disabled ? "Local GPU LLM (Unavailable on this server)" : "Local GPU LLM (100% Offline)";
+  renderTranslatorNotice();
+}
+
+function renderTranslatorNotice() {
+  const selected = el.translatorSelect.value;
+  const unavailable = Boolean(el.translatorSelect.selectedOptions[0]?.disabled);
+  let notice = "";
+  if (unavailable) {
+    notice = LOCAL_UNAVAILABLE;
+  } else if (selected === "google" || (selected === "auto" && serverTranslator === "google")) {
+    notice = "Online mode: sends transcript text to Google Translate (0 VRAM)";
+  } else if (selected === "auto" && serverTranslator === "openai" && serverOnlineTranslation) {
+    notice = "Online mode: sends transcript text to remote OpenAI-compatible API";
+  }
+  if (el.onlineNotice.textContent !== notice) {
+    el.onlineNotice.textContent = notice;
+  }
+  el.onlineNotice.hidden = !notice;
+  if (unavailable && !isRunning && !isBusy) {
+    setStatus(LOCAL_UNAVAILABLE, true);
+  } else if (el.statusMsg.textContent === LOCAL_UNAVAILABLE) {
+    setStatus("");
   }
 }
 
@@ -164,6 +203,7 @@ async function refreshHealth() {
       data.llm_profile.length > 0;
     if (!isValidServer) {
       serverOnline = false;
+      renderTranslatorHealth(null);
       el.serverDot.classList.remove("online");
       el.healthLine.textContent = `Port ${port} is used by another service (not SubLoom)`;
       el.vramLine.textContent = `Change port or stop the other app on port ${port}`;
@@ -171,12 +211,14 @@ async function refreshHealth() {
       return;
     }
     serverOnline = data.status === "ok";
+    renderTranslatorHealth(data);
     el.serverDot.classList.toggle("online", serverOnline);
     const tierTag = data.hardware_profile ? `[${data.hardware_profile}] ` : "";
     el.healthLine.textContent = serverOnline
       ? `${tierTag}${data.asr} • ${data.llm_profile}`
       : `Starting server (${data.status})…`;
-    const backendTag = data.llama_backend ? ` • ${String(data.llama_backend).toUpperCase()}` : "";
+    const hasLocalLlm = !serverTranslator || serverTranslator === "local";
+    const backendTag = hasLocalLlm && data.llama_backend ? ` • ${String(data.llama_backend).toUpperCase()}` : "";
     if (data.vram_used_mb != null && data.vram_total_mb != null) {
       const usedG = (data.vram_used_mb / 1024).toFixed(1);
       const totalG = (data.vram_total_mb / 1024).toFixed(1);
@@ -190,9 +232,10 @@ async function refreshHealth() {
       return;
     }
     serverOnline = false;
+    renderTranslatorHealth(null);
     el.serverDot.classList.remove("online");
     el.healthLine.textContent = `Server offline (127.0.0.1:${port})`;
-    el.vramLine.textContent = "Run Live-Sub.bat from your SubLoom folder";
+    el.vramLine.textContent = "Run SubLoomTray.exe from your SubLoom folder";
     renderButton();
   }
 }
@@ -221,6 +264,7 @@ async function refreshBackgroundState() {
       } else if (!localErrorPinned) {
         setStatus("");
       }
+      renderTranslatorNotice();
       renderButton();
     }
   } catch (_) {}
@@ -237,6 +281,7 @@ async function saveAndPushConfig() {
 async function init() {
   const stored = await chrome.storage.local.get(["subloomSettings", "subtitlesOpenSettings", "subloomLiveHistory"]);
   applyFormSettings({ ...DEFAULT_SETTINGS, ...(stored.subtitlesOpenSettings || {}), ...(stored.subloomSettings || {}) });
+  renderTranslatorNotice();
   if (stored.subloomLiveHistory) {
     const initialHistory = SubLoomSrtExport.normalizeHistory(stored.subloomLiveHistory);
     renderHistoryControls(initialHistory.entries.length);
@@ -245,6 +290,7 @@ async function init() {
   for (const inputEl of [
     el.sourceLangSelect,
     el.targetLangSelect,
+    el.translatorSelect,
     el.pronounsInput,
     el.vadSelect,
     el.fontSizeRange,
@@ -258,6 +304,10 @@ async function init() {
   ]) {
     inputEl.addEventListener("change", () => {
       localErrorPinned = false;
+      if (inputEl === el.translatorSelect) {
+        renderTranslatorNotice();
+        renderButton();
+      }
       el.portInput.value = String(normalizePort(el.portInput.value));
       saveAndPushConfig().catch(() => {});
       if (inputEl === el.portInput) {

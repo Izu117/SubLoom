@@ -143,13 +143,14 @@
 
   function renderTelemetry(data) {
     const isOk = data.status === "ok";
+    const translator = { google: "Free Google Translate", openai: "OpenAI-compatible API" }[data.translator_backend];
     el.serverPill.className = `status-pill ${isOk ? "is-online" : "is-starting"}`;
-    el.serverPillText.textContent = isOk ? "Ready" : "Starting models…";
+    el.serverPillText.textContent = isOk ? (translator ? `Ready • ${translator}` : "Ready") : "Starting models…";
 
     const backend = String(data.llama_backend || "cpu").toUpperCase();
     const prof = String(data.hardware_profile || "auto").toUpperCase();
-    el.profileChip.textContent = `${prof} • ${backend}`;
-    el.backendBadge.textContent = backend;
+    el.profileChip.textContent = translator ? prof : `${prof} • ${backend}`;
+    el.backendBadge.textContent = translator || backend;
 
     el.gpuName.textContent = data.gpu_name || (backend === "CPU" ? "CPU Fallback Mode" : "NVIDIA GPU");
     el.asrModel.textContent = data.asr || "—";
@@ -157,7 +158,9 @@
     el.llmModel.title = data.llm || "";
 
     const layers = Number(data.gpu_layers);
-    if (!Number.isFinite(layers) || layers <= 0) {
+    if (translator) {
+      el.gpuLayers.textContent = "0 (No Local LLM)";
+    } else if (!Number.isFinite(layers) || layers <= 0) {
       el.gpuLayers.textContent = "0 (CPU)";
     } else if (layers >= 99) {
       el.gpuLayers.textContent = "Full GPU (99)";

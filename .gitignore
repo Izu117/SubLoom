@@ -1,5 +1,6 @@
 # Virtual environments & Python caches
 Engine/venv/
+Engine/vendor/
 Engine/python/
 __pycache__/
 *.py[cod]
@@ -11,6 +12,10 @@ Engine/llama/
 Models/
 Cache/
 Output_Subtitles/
+graphify-out/
+SubLoomTray.exe
+dist/
+*.zip
 
 # User-local hardware override
 config.local.json

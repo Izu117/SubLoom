@@ -8,6 +8,7 @@ let flushTimer = null;
 let currentConfig = {
   source_lang: "auto",
   target_lang: "en",
+  translator_backend: "auto",
   pronouns: "",
   vad_threshold: 0.35,
   drafts: true
@@ -20,7 +21,7 @@ function sendControl(payload) {
 }
 
 function relay(message) {
-  chrome.runtime.sendMessage({ ...message, sessionId: activeSessionId }).catch(() => {});
+  return chrome.runtime.sendMessage({ ...message, sessionId: activeSessionId }).catch(() => {});
 }
 
 async function cleanupCapture() {
@@ -41,12 +42,8 @@ async function cleanupCapture() {
     } catch (_) {}
     sourceNode = null;
   }
-  if (audioCtx) {
-    try {
-      await audioCtx.close();
-    } catch (_) {}
-    audioCtx = null;
-  }
+  const context = audioCtx;
+  audioCtx = null;
   if (mediaStream) {
     const stream = mediaStream;
     mediaStream = null;
@@ -61,6 +58,11 @@ async function cleanupCapture() {
       if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
         socket.close(1000, "Stopped");
       }
+    } catch (_) {}
+  }
+  if (context) {
+    try {
+      await context.close();
     } catch (_) {}
   }
 }
@@ -132,39 +134,55 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
     }, 8000);
 
     socket.onopen = () => {
-      // Wait for {"type": "ready"} from server before resolving startup handshake.
+      // Wait for the server to accept the capture configuration.
     };
 
     socket.onmessage = (event) => {
-      if (typeof event.data !== "string") {
+      if (ws !== socket || typeof event.data !== "string") {
         return;
       }
       try {
         const data = JSON.parse(event.data);
         if (data.type === "ready") {
-          clearTimeout(startupTimer);
-          handshakeSucceeded = true;
           sendControl({
             type: "config",
             source_lang: currentConfig.source_lang || "auto",
             target_lang: currentConfig.target_lang || "en",
+            translator_backend: currentConfig.translator_backend || "auto",
             pronouns: currentConfig.pronouns || "",
             vad_threshold: Number(currentConfig.vad_threshold || 0.35),
             drafts: currentConfig.drafts !== false
           });
-          relay({ type: "OFFSCREEN_STATUS", state: "listening" });
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
         } else if (data.type === "subtitle") {
           relay({ type: "OFFSCREEN_SUBTITLE", payload: data });
         } else if (data.type === "subtitle_draft") {
           relay({ type: "OFFSCREEN_DRAFT", payload: data });
         } else if (data.type === "status") {
-          relay({ type: "OFFSCREEN_STATUS", state: data.state, detail: data });
+          if (!settled && data.state === "configured") {
+            clearTimeout(startupTimer);
+            handshakeSucceeded = true;
+            settled = true;
+            relay({ type: "OFFSCREEN_STATUS", state: "listening" });
+            resolve();
+          } else {
+            relay({ type: "OFFSCREEN_STATUS", state: data.state, detail: data });
+          }
         } else if (data.type === "error") {
           const errMsg = data.message || "Server error";
+          if (data.code === "translator_unavailable") {
+            failStartup(errMsg);
+            const stopping = cleanupCapture();
+            chrome.runtime.sendMessage({ type: "LIVE_ERROR", error: errMsg }).catch(() => {});
+            const reporting = relay({ type: "OFFSCREEN_ERROR", message: errMsg });
+            if (handshakeSucceeded) {
+              Promise.all([stopping, reporting]).then(() => {
+                if (activeSessionId === sessionAtStart && !ws) {
+                  relay({ type: "OFFSCREEN_WS_CLOSED" });
+                }
+              }).catch(() => {});
+            }
+            return;
+          }
           relay({ type: "OFFSCREEN_ERROR", message: errMsg });
           if (!settled) {
             failStartup(errMsg);
@@ -174,7 +192,7 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
     };
 
     socket.onerror = () => {
-      const errMsg = `Could not connect to ${wsUrl}. Start Live-Sub.bat first.`;
+      const errMsg = `Could not connect to ${wsUrl}. Start SubLoomTray.exe first.`;
       relay({ type: "OFFSCREEN_ERROR", message: errMsg });
       failStartup(errMsg);
     };
@@ -189,7 +207,7 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
       }
       if (!settled) {
         const closeDetail = event && event.reason ? ` (${event.reason})` : "";
-        failStartup(`WebSocket closed before server ready${closeDetail}.`);
+        failStartup(`WebSocket closed before capture was configured${closeDetail}.`);
       }
     };
   });
@@ -226,6 +244,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       type: "config",
       source_lang: currentConfig.source_lang || "auto",
       target_lang: currentConfig.target_lang || "en",
+      translator_backend: currentConfig.translator_backend || "auto",
       pronouns: currentConfig.pronouns || "",
       vad_threshold: Number(currentConfig.vad_threshold || 0.35),
       drafts: currentConfig.drafts !== false

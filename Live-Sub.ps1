@@ -1,11 +1,15 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("auto", "gtx-low", "gtx-8gb", "rtx-mid", "rtx-high")]
+    [ValidateSet("auto", "lite", "gtx-low", "gtx-8gb", "rtx-mid", "rtx-high")]
     [string]$Profile = "auto",
     [int]$Port = 8766,
     [string]$Asr = "",
     [string]$Llm = "",
-    [int]$GpuLayers = -1
+    [int]$GpuLayers = -1,
+    [ValidateSet("auto", "local", "google", "openai")]
+    [string]$Translator = "auto",
+    [string]$LlmUrl = "",
+    [string]$LlmModel = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,9 +21,11 @@ if (-not (Test-Path $VenvPy)) {
     exit 1
 }
 
-$ArgsList = @("-X", "utf8", "-m", "Engine.live_server", "--port", "$Port", "--profile", $Profile)
+$ArgsList = @("-X", "utf8", "-m", "Engine.live_server", "--port", "$Port", "--profile", $Profile, "--translator", $Translator)
 if ($Asr) { $ArgsList += @("--asr", $Asr) }
 if ($Llm) { $ArgsList += @("--llm", $Llm) }
+if ($LlmUrl) { $ArgsList += @("--llm-url", $LlmUrl) }
+if ($LlmModel) { $ArgsList += @("--llm-model", $LlmModel) }
 if ($GpuLayers -ge 0) { $ArgsList += @("--gpu-layers", "$GpuLayers") }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
