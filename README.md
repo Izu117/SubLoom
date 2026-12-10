@@ -47,7 +47,7 @@
 - **Two Modes in One Repo**
   1. **Real-Time Browser Overlay (`Extension/` + `SubLoomTray.exe`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`). Features adaptive dual-threshold VAD endpointing, 0-VRAM speaker-change tagging (`[S1]`/`[S2]`), live italic drafts while speaking (`< 0.8s`), auto-anchored & draggable `<video>` overlay (fullscreen-safe Top-Layer Popover), and 1-click **Export `.srt`** (target-only or bilingual).
   2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` (and optional `.bilingual.srt` via `--bilingual` / `-Bilingual`) files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
-- **Privacy-First & Transparent Backends:** Runs strictly on loopback (`127.0.0.1:8766`) with zero telemetry. Choosing **Local GPU LLM** guarantees zero outbound transcript calls — if local models are unavailable, SubLoom halts capture cleanly instead of falling back online silently. **Lite Mode** (Free Google Translate) and remote `--llm-url` endpoints always display an explicit online notice.
+- **Privacy-First & Transparent Backends:** Runs strictly on loopback (`127.0.0.1:8766`) with zero telemetry. Choosing **Local GPU LLM** guarantees zero outbound transcript calls. If local models are unavailable, SubLoom halts capture cleanly instead of falling back online silently. **Lite Mode** (Free Google Translate) and remote `--llm-url` endpoints always display an explicit online notice.
 - **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
   - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
   - Automatically installs PyTorch `cu128` for Blackwell RTX 50xx (`sm_120`, including 8–12 GB models like RTX 5060/5070), `cu124` for GTX 10xx–RTX 40xx, and CPU fallback when no NVIDIA GPU is detected.
@@ -88,7 +88,7 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 
 | Capability | **SubLoom (Local)** | Cloud Subtitle Extensions | Browser Built-in Live Caption | Whisper-Only CLI Tools |
 | --- | --- | --- | --- | --- |
-| **100% Local & Free (No API Keys / Limits)** | **Yes** | No (paid APIs / quotas) | Partial (often cloud-backed) | Yes |
+| **Offline Local Mode (No API Keys / Limits)** | **Yes** (Local GPU; optional online Lite) | No (paid APIs / quotas) | Partial (often cloud-backed) | Yes |
 | **Real-Time Browser Overlay + Tab Audio Capture** | **Yes** (Chrome & Edge MV3) | Partial (mostly CC-only) | Yes (OS/browser box) | No |
 | **Fullscreen-Safe Top-Layer Rendering** | **Yes** (`popover="manual"`) | Often breaks in fullscreen | Limited styling | N/A |
 | **Fast-Path CC + Live Draft Captions** | **Yes** (`~343 ms` CC / `~333 ms` draft) | CC only | No translation drafts | No |
@@ -107,7 +107,7 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 
 ### 1. Install SubLoom v1.3.0
 
-Extract **`SubLoom-v1.3.0-Windows.zip`** from Releases, then double-click **`Install.bat`**. Setup provisions Python 3.11 locally with portable `uv`. Choose the recommended profile or select **Lite** for CPU Whisper int8 and Free Google Translate.
+Download and extract **`SubLoom-v1.3.0-Windows.zip`** from [GitHub Releases](https://github.com/Izu117/SubLoom/releases/latest), then double-click **`Install.bat`** (or clone the repo and run `Install.bat` directly). Setup provisions Python 3.11 locally with portable `uv`. Choose the recommended profile or select **Lite** for CPU Whisper int8 and Free Google Translate.
 
 After setup, double-click **`SubLoomTray.exe`** to run the live server in the background without a console window. Double-click its notification-area icon to open the Web Console at `http://127.0.0.1:8766`. Right-click to switch translators, restart the server, inspect the log, or quit.
 
@@ -227,7 +227,7 @@ SubLoom/
 │   ├── SubLoomTray.cs
 │   ├── Build-SubLoomTray.ps1
 │   └── SubLoom.ico
-├── SubLoomTray.exe         # Built Windows tray launcher
+├── SubLoomTray.exe         # Included in Release ZIP (or built via tray/Build-SubLoomTray.ps1)
 ├── docs/                   # Brand logo, hero banner, 3-step setup guide, live YouTube demo GIF & social preview
 ├── .github/                # Windows CI workflow & structured Issue templates
 ├── tests/                  # Unit tests (pytest + Node.js Extension tests)
@@ -281,4 +281,4 @@ Contributions, bug reports, and GTX/RTX benchmark reports are welcome! See [CONT
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License (see [LICENSE](LICENSE)).
