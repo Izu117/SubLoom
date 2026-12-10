@@ -128,12 +128,17 @@ class LiveTranslator:
         pronouns: str | None = None,
     ) -> None:
         with self._lock:
+            prev_tgt = self.target_lang
             if source_lang is not None or target_lang is not None or mode is not None:
                 eff_src = source_lang if source_lang is not None else (None if mode else self.source_lang)
                 eff_tgt = target_lang if target_lang is not None else (None if mode else self.target_lang)
                 self.source_lang, self.target_lang = normalize_routing(
                     source_lang=eff_src, target_lang=eff_tgt, mode=mode
                 )
+            if self.target_lang != prev_tgt:
+                # Clear prior-language history immediately so switching target_lang never leaks the old language.
+                self._gen += 1
+                self.history.clear()
             if pronouns is not None:
                 self.pronouns = pronouns.strip()
             _, self._rules = load_translation_rules(
@@ -161,6 +166,7 @@ class LiveTranslator:
         text: str,
         *,
         lang: str | None = None,
+        speaker: str | None = None,
         source_lang_override: str | None = None,
         target_lang_override: str | None = None,
         pronouns_override: str | None = None,
@@ -202,7 +208,10 @@ class LiveTranslator:
         if resolved_lang == tgt_lang:
             with self._lock:
                 if call_gen == self._gen:
-                    self.history.append({"src": cleaned, "out": cleaned})
+                    entry = {"src": cleaned, "out": cleaned}
+                    if speaker:
+                        entry["speaker"] = speaker
+                    self.history.append(entry)
             return {
                 "src": cleaned,
                 "text": cleaned,
@@ -218,6 +227,8 @@ class LiveTranslator:
             "previous_context": history_snap,
             "current": cleaned,
         }
+        if speaker:
+            payload["speaker"] = speaker
         if active_pronouns:
             payload["pronoun_rule" if tgt_lang == "vi" else "style_note"] = active_pronouns
         terms = {k: v for k, v in rules.get("terms", {}).items() if k in cleaned}
@@ -273,7 +284,10 @@ class LiveTranslator:
         if out_text:
             with self._lock:
                 if call_gen == self._gen:
-                    self.history.append({"src": cleaned, "out": out_text})
+                    entry = {"src": cleaned, "out": out_text}
+                    if speaker:
+                        entry["speaker"] = speaker
+                    self.history.append(entry)
         return {
             "src": cleaned,
             "text": out_text,

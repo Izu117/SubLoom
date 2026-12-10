@@ -53,6 +53,9 @@ _HAS_TH_RE = re.compile(r"[\u0E00-\u0E7F]")
 _VI_DIACRITIC_RE = re.compile(
     r"[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđĐ]"
 )
+_VI_EXCLUSIVE_RE = re.compile(
+    r"[ăằắẳẵặấầẩẫậđĐẻẽẹềếểễệỉĩịỏõọồốổỗộơờớởỡợủũụưừứửữựỳỷỹỵ]"
+)
 _EN_STOPWORDS_RE = re.compile(
     r"\b(?:the|to|me|my|you|your|is|are|was|were|be|been|have|has|do|does|did|will|would|can|could|not|this|that|it|in|on|at|for|with|from|of|and|or|but|please)\b",
     re.IGNORECASE,
@@ -207,6 +210,8 @@ def check_target_script_residue(
         return "cjk_residue"
     if _HAS_KO_RE.search(text):
         return "korean_residue"
+    if tgt == "en" and _VI_EXCLUSIVE_RE.search(text):
+        return "vietnamese_leak"
     if (
         tgt == "vi"
         and not _VI_DIACRITIC_RE.search(text)

@@ -526,3 +526,96 @@ def test_offline_job_cancellation(tmp_path: Path) -> None:
             assert state == "cancelled"
     finally:
         manager.shutdown()
+
+
+def _make_voice_frame(f0_hz: float, frame_idx: int, bright: bool = False) -> np.ndarray:
+    t = (np.arange(512, dtype=np.float32) + frame_idx * 512) / 16000.0
+    if bright:
+        sig = 0.14 * np.sin(2 * np.pi * f0_hz * t) + 0.12 * np.sin(2 * np.pi * (f0_hz * 4.0) * t) + 0.10 * np.sin(2 * np.pi * (f0_hz * 7.0) * t)
+    else:
+        sig = 0.20 * np.sin(2 * np.pi * f0_hz * t) + 0.14 * np.sin(2 * np.pi * (f0_hz * 2.0) * t) + 0.05 * np.sin(2 * np.pi * (f0_hz * 3.0) * t)
+    return sig.astype(np.float32)
+
+
+def test_vad_speaker_change_splits_turns_and_tracks_speakers() -> None:
+    seg = StreamingSpeechSegmenter(
+        threshold=0.35,
+        min_speech_ms=250,
+        min_silence_ms=320,
+        max_speech_ms=3800,
+        enable_speaker_split=True,
+        speech_prob_fn=lambda chunk: 0.85 if float(np.sqrt(np.mean(chunk * chunk))) > 0.02 else 0.05,
+    )
+    emitted = []
+    # Speaker 1 (low male voice, 110 Hz) for ~1.15s (36 frames)
+    for i in range(36):
+        emitted.extend(seg.push(_make_voice_frame(110.0, i, bright=False)))
+    # Immediately switch to Speaker 2 (bright female voice, 260 Hz) with ZERO silence gap!
+    for i in range(36, 60):
+        emitted.extend(seg.push(_make_voice_frame(260.0, i, bright=True)))
+    # Trailing silence to finalize Speaker 2
+    for _ in range(14):
+        emitted.extend(seg.push(np.zeros(512, dtype=np.float32)))
+
+    assert len(emitted) >= 2
+    assert emitted[0].split_reason == "speaker_change"
+    assert emitted[0].speaker_id == "S1"
+    assert emitted[1].speaker_id == "S2"
+    assert emitted[1].speaker_changed is True
+
+
+def test_vad_hysteresis_rejects_single_click_and_tightens_long_pause() -> None:
+    # Single-frame click must NOT trigger speech onset (requires 2 consecutive frames >= threshold)
+    click_probs = iter([0.05, 0.90, 0.05, 0.05, 0.05])
+    seg_click = StreamingSpeechSegmenter(
+        threshold=0.35,
+        speech_prob_fn=lambda _c: next(click_probs, 0.0),
+    )
+    for _ in range(5):
+        assert seg_click.push(np.full(512, 0.1, dtype=np.float32)) == []
+    assert seg_click.flush() == []
+
+    # Long speech (~2.9s = 90 frames) should finalize on a crisp 160ms (5 frames) silence instead of 320ms
+    probs = iter([0.85] * 90 + [0.05] * 6)
+    seg_long = StreamingSpeechSegmenter(
+        threshold=0.35,
+        min_silence_ms=320,
+        max_speech_ms=3800,
+        enable_speaker_split=False,
+        speech_prob_fn=lambda _c: next(probs, 0.0),
+    )
+    emitted = []
+    for _ in range(96):
+        emitted.extend(seg_long.push(np.full(512, 0.12, dtype=np.float32)))
+    assert len(emitted) == 1
+    assert emitted[0].split_reason == "silence"
+
+
+def test_live_translator_clears_history_on_target_switch_and_blocks_vi_in_en() -> None:
+    # First translate JA -> VI, then switch to JA -> EN: history must clear and Vietnamese leak must retry!
+    calls = {"n": 0}
+
+    def _reply(payload: dict[str, Any]) -> dict[str, Any]:
+        calls["n"] += 1
+        if payload.get("target_lang") == "vi":
+            return {"text": "Chào buổi sáng nhé"}
+        # Simulate model accidentally leaking Vietnamese on first EN attempt, then succeeding on retry
+        if calls["n"] == 2:
+            return {"text": "Hôm nay trời đẹp lắm"}
+        return {"text": "The weather is lovely today"}
+
+    llm = _MockLiveLLM(_reply)
+    tr = LiveTranslator(llm, source_lang="ja", target_lang="vi")
+    r_vi = tr.translate("おはようございます", lang="ja", speaker="S1")
+    assert r_vi["text"] == "Chào buổi sáng nhé"
+    assert len(tr.history) == 1
+    assert tr.history[0]["speaker"] == "S1"
+
+    tr.configure(target_lang="en")
+    assert len(tr.history) == 0  # Prior Vietnamese history cleared immediately!
+
+    r_en = tr.translate("今日はいい天気ですね", lang="ja", speaker="S2")
+    assert r_en["target_lang"] == "en"
+    assert r_en["text"] == "The weather is lovely today"
+    assert llm.calls[1]["user"]["previous_context"] == []
+    assert llm.calls[1]["user"]["speaker"] == "S2"

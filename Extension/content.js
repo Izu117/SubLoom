@@ -1,7 +1,7 @@
 (() => {
   const HOST_ID = "subloom-host";
   const YT_STYLE_ID = "subloom-yt-hide";
-  const CLEAR_DELAY_MS = 6000;
+  const CLEAR_DELAY_MS = 8000;
   const CHILDLESS_TAGS = new Set(["AUDIO", "CANVAS", "EMBED", "IFRAME", "IMG", "OBJECT", "VIDEO"]);
   const isTopFrame = window === window.top;
   const isYouTube = /(?:^|\.)youtube\.com$/i.test(location.hostname);
@@ -17,6 +17,11 @@
   let scanTimer = null;
   let isActive = false;
   let observer = null;
+  let anchorVideo = null;
+  let videoResizeObserver = null;
+  let positionRaf = 0;
+  let manualOffset = null; // { dx, dy } relative to auto-anchored position when user drags box
+  let dragState = null;
 
   const hookedVideos = new WeakSet();
   const boundTrackLists = new WeakSet();
@@ -130,6 +135,14 @@
           box-shadow: 0 8px 28px rgba(0, 0, 0, 0.50);
           border: 1px solid rgba(255, 255, 255, 0.14);
           font-family: "Segoe UI", "Noto Sans", Arial, sans-serif;
+          pointer-events: auto;
+          cursor: grab;
+          user-select: text;
+        }
+        .wrap.dragging {
+          cursor: grabbing;
+          user-select: none;
+          border-color: rgba(245, 158, 11, 0.55);
         }
         .wrap.visible {
           display: flex;
@@ -191,6 +204,170 @@
     draftEl = shadow.getElementById("draft");
     srcEl = shadow.getElementById("src");
     badgeEl = shadow.getElementById("badge");
+    boxEl.title = "Drag to reposition • Double-click to auto-anchor to video";
+
+    boxEl.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      manualOffset = null;
+      positionOverlayToVideo();
+    });
+
+    boxEl.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) {
+        return;
+      }
+      const startDx = manualOffset ? manualOffset.dx : 0;
+      const startDy = manualOffset ? manualOffset.dy : 0;
+      dragState = {
+        pointerId: ev.pointerId,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        baseDx: startDx,
+        baseDy: startDy,
+        moved: false
+      };
+      try {
+        boxEl.setPointerCapture(ev.pointerId);
+      } catch (_) {}
+    });
+
+    boxEl.addEventListener("pointermove", (ev) => {
+      if (!dragState || ev.pointerId !== dragState.pointerId) {
+        return;
+      }
+      const dx = ev.clientX - dragState.startX;
+      const dy = ev.clientY - dragState.startY;
+      if (!dragState.moved && Math.hypot(dx, dy) < 5) {
+        return;
+      }
+      dragState.moved = true;
+      boxEl.classList.add("dragging");
+      manualOffset = { dx: dragState.baseDx + dx, dy: dragState.baseDy + dy };
+      positionOverlayToVideo();
+    });
+
+    const endDrag = (ev) => {
+      if (!dragState || ev.pointerId !== dragState.pointerId) {
+        return;
+      }
+      try {
+        boxEl.releasePointerCapture(ev.pointerId);
+      } catch (_) {}
+      boxEl.classList.remove("dragging");
+      dragState = null;
+    };
+    boxEl.addEventListener("pointerup", endDrag);
+    boxEl.addEventListener("pointercancel", endDrag);
+  }
+
+  function findPrimaryVideo() {
+    if (!isTopFrame) {
+      return null;
+    }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (vw <= 0 || vh <= 0) {
+      return null;
+    }
+    let best = null;
+    let bestScore = -1;
+    for (const video of document.querySelectorAll("video")) {
+      const rect = video.getBoundingClientRect();
+      if (rect.width < 180 || rect.height < 100) {
+        continue;
+      }
+      const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+      const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+      const visArea = visW * visH;
+      if (visArea < 16000) {
+        continue;
+      }
+      const playing = !video.paused && !video.ended && video.readyState >= 2;
+      const audible = !video.muted && video.volume > 0;
+      const score = visArea + (playing ? 1e9 : 0) + (audible ? 1e8 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        best = video;
+      }
+    }
+    return best;
+  }
+
+  function bindAnchorVideo(video) {
+    if (video === anchorVideo) {
+      return;
+    }
+    if (videoResizeObserver) {
+      videoResizeObserver.disconnect();
+      videoResizeObserver = null;
+    }
+    anchorVideo = video;
+    if (anchorVideo && typeof ResizeObserver === "function") {
+      videoResizeObserver = new ResizeObserver(() => {
+        schedulePositionOverlay();
+      });
+      videoResizeObserver.observe(anchorVideo);
+    }
+  }
+
+  function positionOverlayToVideo() {
+    if (!isTopFrame || !hostEl || !boxEl) {
+      return;
+    }
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    const userBottom = Math.max(8, Math.min(240, Number(currentSettings.bottomOffset ?? 48)));
+    const fsEl = deepFullscreenElement(document);
+
+    if (fsEl) {
+      hostEl.style.left = "0px";
+      hostEl.style.right = "0px";
+      hostEl.style.width = "100vw";
+      hostEl.style.bottom = `${userBottom}px`;
+      boxEl.style.maxWidth = "min(86vw, 960px)";
+    } else {
+      const video = findPrimaryVideo();
+      bindAnchorVideo(video);
+      if (video) {
+        const rect = video.getBoundingClientRect();
+        const clampedLeft = Math.max(0, Math.min(vw - 220, Math.round(rect.left)));
+        const clampedRight = Math.min(vw, Math.max(clampedLeft + 220, Math.round(rect.right)));
+        const width = clampedRight - clampedLeft;
+        const clampedBottomEdge = Math.min(vh, Math.max(120, rect.bottom));
+        const smartPad = Math.min(userBottom, Math.max(12, Math.round(rect.height * 0.25)));
+        const bottomPx = Math.max(8, Math.round(vh - clampedBottomEdge) + smartPad);
+
+        hostEl.style.left = `${clampedLeft}px`;
+        hostEl.style.right = "auto";
+        hostEl.style.width = `${width}px`;
+        hostEl.style.bottom = `${bottomPx}px`;
+        boxEl.style.maxWidth = `${Math.max(220, Math.min(width - 28, 960))}px`;
+      } else {
+        hostEl.style.left = "0px";
+        hostEl.style.right = "0px";
+        hostEl.style.width = "100vw";
+        hostEl.style.bottom = `${userBottom}px`;
+        boxEl.style.maxWidth = "min(86vw, 960px)";
+      }
+    }
+
+    if (manualOffset) {
+      const clampedDx = Math.max(-vw * 0.45, Math.min(vw * 0.45, manualOffset.dx));
+      const clampedDy = Math.max(-vh * 0.85, Math.min(vh * 0.35, manualOffset.dy));
+      boxEl.style.transform = `translate(${Math.round(clampedDx)}px, ${Math.round(clampedDy)}px)`;
+    } else {
+      boxEl.style.transform = "";
+    }
+  }
+
+  function schedulePositionOverlay() {
+    if (!isTopFrame || !isActive || positionRaf) {
+      return;
+    }
+    positionRaf = requestAnimationFrame(() => {
+      positionRaf = 0;
+      positionOverlayToVideo();
+    });
   }
 
   function syncOverlayMount(forceRepromote = false) {
@@ -246,10 +423,7 @@
     if (!outEl || !srcEl || !badgeEl || !draftEl) {
       return;
     }
-    if (hostEl) {
-      const bottomPx = Math.max(8, Math.min(240, Number(currentSettings.bottomOffset ?? 48)));
-      hostEl.style.bottom = `${bottomPx}px`;
-    }
+    positionOverlayToVideo();
     const px = Number(currentSettings.fontSize || 24);
     outEl.style.fontSize = `${px}px`;
     draftEl.style.fontSize = `${Math.max(13, Math.round(px * 0.68))}px`;
@@ -684,6 +858,9 @@
     if (isYouTube && isTopFrame) {
       inspectYouTubePlayer();
     }
+    if (isTopFrame) {
+      positionOverlayToVideo();
+    }
   }
 
   function scheduleScanVideos() {
@@ -725,6 +902,8 @@
       ccActive = false;
 
       if (isTopFrame) {
+        bindAnchorVideo(null);
+        manualOffset = null;
         clearSubtitle();
         teardownPortal();
       }
@@ -747,6 +926,8 @@
   if (isTopFrame) {
     document.addEventListener("fullscreenchange", handleFullscreenChange);
     document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    window.addEventListener("scroll", schedulePositionOverlay, { passive: true });
+    window.addEventListener("resize", schedulePositionOverlay, { passive: true });
   }
 
   window.addEventListener("pagehide", () => {
@@ -835,13 +1016,15 @@
       outEl.textContent = p.text || p.vi || "";
       srcEl.textContent = currentSettings.showOriginal ? (p.src || "") : "";
       if (currentSettings.showLatency && p.total_ms != null) {
+        const spkTag = p.speaker ? `[${p.speaker}] ` : "";
         const langTag = (p.lang || "").toUpperCase();
         const tgtTag = p.target_lang ? `→${String(p.target_lang).toUpperCase()}` : "";
         const modeTag = p.asr_ms === 0 ? "CC" : `ASR ${p.asr_ms ?? 0}`;
-        badgeEl.textContent = `${langTag}${tgtTag} • ${p.total_ms} ms (${modeTag} + LLM ${p.llm_ms ?? 0})`;
+        badgeEl.textContent = `${spkTag}${langTag}${tgtTag} • ${p.total_ms} ms (${modeTag} + LLM ${p.llm_ms ?? 0})`;
       } else {
         badgeEl.textContent = "";
       }
+      schedulePositionOverlay();
       scheduleClear();
       return;
     }

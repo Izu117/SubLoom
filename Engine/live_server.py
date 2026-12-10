@@ -315,6 +315,8 @@ def create_app(
     )
     app.state.gpu_lock = asyncio.Lock()
     app.state.gpu_thread_lock = threading.Lock()
+    app.state.llm_lock = asyncio.Lock()
+    app.state.llm_thread_lock = threading.Lock()
     app.state.started_at = time.time()
     app.state.sessions: dict[str, dict[str, Any]] = {}
     app.state.active_sessions = 0
@@ -488,8 +490,8 @@ def create_app(
         )
         try:
             return await _run_on_gpu(
-                app.state.gpu_lock,
-                app.state.gpu_thread_lock,
+                app.state.llm_lock,
+                app.state.llm_thread_lock,
                 translator.translate,
                 req.text,
                 lang=req.lang,
@@ -606,11 +608,12 @@ def create_app(
                                         await _send_safe({"type": "status", "state": "listening"})
                                         continue
                                     tr = await _run_on_gpu(
-                                        app.state.gpu_lock,
-                                        app.state.gpu_thread_lock,
+                                        app.state.llm_lock,
+                                        app.state.llm_thread_lock,
                                         translator.translate,
                                         cleaned,
                                         lang=det_lang,
+                                        speaker=seg.speaker_id,
                                         source_lang_override=snap_src,
                                         target_lang_override=snap_tgt,
                                         pronouns_override=snap_pron,
@@ -632,6 +635,9 @@ def create_app(
                                             "text": tr["text"],
                                             "lang": tr["lang"],
                                             "target_lang": tr["target_lang"],
+                                            "speaker": seg.speaker_id,
+                                            "speaker_changed": seg.speaker_changed,
+                                            "split_reason": seg.split_reason,
                                             "asr_ms": asr_ms,
                                             "llm_ms": tr["llm_ms"],
                                             "total_ms": total_ms,
@@ -646,8 +652,8 @@ def create_app(
                                     if not text:
                                         continue
                                     tr = await _run_on_gpu(
-                                        app.state.gpu_lock,
-                                        app.state.gpu_thread_lock,
+                                        app.state.llm_lock,
+                                        app.state.llm_thread_lock,
                                         translator.translate,
                                         text,
                                         lang=payload.get("lang"),
@@ -731,7 +737,7 @@ def create_app(
                         _enqueue("segment", seg)
                     if drafts_enabled and work_queue.empty():
                         snap = segmenter.peek_active()
-                        if snap is not None:
+                        if snap is not None and snap.size <= int(3.5 * SAMPLE_RATE):
                             pending_draft = (snap, session_gen, translator.source_lang)
                             work_ready.set()
                     continue
@@ -776,7 +782,13 @@ def create_app(
                         if not np.isfinite(new_threshold):
                             await _send_safe({"type": "error", "message": "Invalid vad_threshold"})
                             continue
+                    prev_tgt = translator.target_lang
                     translator.configure(source_lang=src_val, target_lang=tgt_val, pronouns=pron_val)
+                    if translator.target_lang != prev_tgt:
+                        session_gen += 1
+                        pending_draft = None
+                        draft_buf.reset()
+                        _drain_queue(work_queue)
                     session_meta["source_lang"] = translator.source_lang
                     session_meta["target_lang"] = translator.target_lang
                     if new_threshold is not None:
