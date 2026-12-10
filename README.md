@@ -17,7 +17,7 @@
 
 <br />
 
-<img src="docs/preview-live.png" alt="SubLoom Live Browser Overlay and Extension Popup Preview" width="100%" />
+<img src="docs/hero-banner.jpg" alt="SubLoom v1.3.0 Live Browser Overlay, Extension Popup, and Silent Tray Preview" width="100%" />
 
 *Choose local translation, key-free Google Translate, or your own OpenAI-compatible API.*
 
@@ -95,6 +95,10 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 ---
 
 ## Quick Start (Windows 10 / 11)
+
+<div align="center">
+<img src="docs/install-guide.jpg" alt="SubLoom 3-Step Zero-Friction Windows Setup" width="100%" />
+</div>
 
 ### 1. Install SubLoom v1.3.0
 
