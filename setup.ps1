@@ -96,6 +96,17 @@ Write-Host "Active profile: $ChosenProfile" -ForegroundColor Cyan
 Write-Host ""
 
 # 2. Bootstrap a checksum-verified uv inside the project.
+function Get-Sha256Hex([string]$FilePath) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+        return ([System.BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+}
+
 function Ensure-PortableUv {
     if (Test-Path -LiteralPath $PortableUvExe -PathType Leaf) { return $PortableUvExe }
 
@@ -106,7 +117,7 @@ function Ensure-PortableUv {
     $zip = Join-Path $downloadDir "uv-$version-win64.zip"
     $stage = Join-Path $downloadDir "uv-$version-win64"
     New-Item -ItemType Directory -Path $downloadDir, $PortableUvDir -Force | Out-Null
-    if (-not (Test-Path -LiteralPath $zip -PathType Leaf) -or (Get-FileHash -LiteralPath $zip).Hash -ne $checksum) {
+    if (-not (Test-Path -LiteralPath $zip -PathType Leaf) -or (Get-Sha256Hex $zip) -ne $checksum) {
         Write-Host "[setup] Downloading portable uv $version..." -ForegroundColor Cyan
         $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
         if ($curl) {
@@ -117,11 +128,13 @@ function Ensure-PortableUv {
             Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing -TimeoutSec 120
         }
     }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash -ne $checksum) {
+    if ((Get-Sha256Hex $zip) -ne $checksum) {
         Remove-Item -LiteralPath $zip -Force
         throw "SHA-256 mismatch for the portable uv archive."
     }
-    Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)
     $binary = Get-ChildItem -LiteralPath $stage -Filter uv.exe -File -Recurse | Select-Object -First 1
     if (-not $binary) { throw "Portable uv.exe is missing from the archive." }
     Copy-Item -LiteralPath $binary.FullName -Destination $PortableUvExe -Force
