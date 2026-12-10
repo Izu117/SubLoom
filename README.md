@@ -19,7 +19,11 @@
 
 <img src="docs/hero-banner.jpg" alt="SubLoom v1.3.0 Live Browser Overlay, Extension Popup, and Silent Tray Preview" width="100%" />
 
-*Choose local translation, key-free Google Translate, or your own OpenAI-compatible API.*
+<p>
+  <strong>SubLoom</strong> is an open-source Windows subtitle engine and Chrome/Edge extension built for watching and translating foreign videos without cloud subscriptions or messy setups. Drop in a video file for offline bilingual <code>.srt</code> generation, or turn on the live overlay to get real-time translated captions anchored directly to any browser <code>&lt;video&gt;</code>.
+</p>
+
+*Run 100% offline on an NVIDIA GPU (GTX Vulkan or RTX CUDA), use Lite Mode on a no-GPU laptop, or point it at Ollama / LM Studio.*
 
 </div>
 
@@ -41,8 +45,9 @@
 
 - **4 Source Languages → 11 Global Target Languages:** Japanese (`ja`), Korean (`ko`), Chinese (`zh`), English (`en`), or `auto` detection → **English (`en`)**, **Vietnamese (`vi`)**, **Spanish (`es`)**, **French (`fr`)**, **German (`de`)**, **Portuguese (`pt`)**, **Indonesian (`id`)**, **Thai (`th`)**, **Japanese (`ja`)**, **Korean (`ko`)**, and **Chinese (`zh`)**.
 - **Two Modes in One Repo**
-  1. **Real-Time Browser Overlay (`Extension/` + `SubLoomTray.exe`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`), live draft captions while speaking (`< 0.8s`), adjustable font size & vertical offset, fullscreen-safe Top-Layer Popover rendering, and automatic session transcript recording with 1-click **Export `.srt`** (target-only or bilingual) right on the popup.
+  1. **Real-Time Browser Overlay (`Extension/` + `SubLoomTray.exe`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`). Features adaptive dual-threshold VAD endpointing, 0-VRAM speaker-change tagging (`[S1]`/`[S2]`), live italic drafts while speaking (`< 0.8s`), auto-anchored & draggable `<video>` overlay (fullscreen-safe Top-Layer Popover), and 1-click **Export `.srt`** (target-only or bilingual).
   2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` (and optional `.bilingual.srt` via `--bilingual` / `-Bilingual`) files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
+- **Privacy-First & Transparent Backends:** Runs strictly on loopback (`127.0.0.1:8766`) with zero telemetry. Choosing **Local GPU LLM** guarantees zero outbound transcript calls — if local models are unavailable, SubLoom halts capture cleanly instead of falling back online silently. **Lite Mode** (Free Google Translate) and remote `--llm-url` endpoints always display an explicit online notice.
 - **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
   - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
   - Automatically installs PyTorch `cu128` for Blackwell RTX 50xx (`sm_120`, including 8–12 GB models like RTX 5060/5070), `cu124` for GTX 10xx–RTX 40xx, and CPU fallback when no NVIDIA GPU is detected.
@@ -223,7 +228,7 @@ SubLoom/
 │   ├── Build-SubLoomTray.ps1
 │   └── SubLoom.ico
 ├── SubLoomTray.exe         # Built Windows tray launcher
-├── docs/                   # Brand logo, live YouTube demo GIF, UI preview & 1280x640 social preview
+├── docs/                   # Brand logo, hero banner, 3-step setup guide, live YouTube demo GIF & social preview
 ├── .github/                # Windows CI workflow & structured Issue templates
 ├── tests/                  # Unit tests (pytest + Node.js Extension tests)
 ├── CONTRIBUTING.md         # Contributor guide & GTX/RTX safety guardrails
@@ -258,6 +263,13 @@ Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check
 - **Port 8766 already in use:** Run `.\Live-Sub.ps1 -Port 8770` and update **Local server port** in the extension popup.
 - **GTX out-of-memory during Live mode:** Switch to `-Profile gtx-low`, pass a manual layer cap (`.\Live-Sub.ps1 -GpuLayers 20`), or let `live_server.py` auto-offload partial layers to system RAM (it automatically computes `gpu_layers` from live free VRAM).
 - **Audio stops playing in the tab when Live Subtitles starts:** Ensure you reloaded the unpacked `Extension/` folder; `offscreen.js` routes `sourceNode` back to `audioCtx.destination` so tab audio stays audible.
+
+---
+
+## Roadmap
+
+- **`v1.4.0` (Upcoming):** Native **macOS (Apple Silicon Metal)** and **Linux (CUDA / Vulkan / Lite)** installers and launchers (`setup.sh` / `live-sub.sh`), verified via multi-OS GitHub Actions CI.
+- **Chrome Web Store listing:** Direct 1-click extension install so non-technical users no longer need Developer Mode / `Load unpacked`.
 
 ---
 
