@@ -35,7 +35,7 @@
 
 <img src="docs/demo-live.gif" alt="SubLoom Live YouTube Subtitle Overlay Demo (Japanese to English on RTX 5070 Ti)" width="100%" />
 
-*Unedited 15-second real-time capture on YouTube (`JA → EN` via Tab Audio Capture: live italic drafts while speaking + finalized translation + original text + latency badge, running 100% locally on an RTX 5070 Ti with `Qwen3-ASR-0.6B` + `HY-MT1.5-7B` CUDA).*
+*Unedited 15-second real-time capture on YouTube (`JA → EN` via Tab Audio Capture: live italic drafts while speaking + 0-VRAM `[S1]/[S2]/[S3]` speaker tags + finalized translation + original text + latency badge anchored to `<video>`, running 100% locally on an RTX 5070 Ti with `Qwen3-ASR-0.6B` + `HY-MT1.5-7B` CUDA).*
 
 </div>
 
