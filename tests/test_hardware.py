@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from io import BytesIO
+import json
+from pathlib import Path
+import sys
 from types import SimpleNamespace
+import zipfile
 
 import pytest
 
@@ -169,3 +174,203 @@ def test_select_llama_release_assets_and_prerelease_list_scan() -> None:
     tag_vk, urls_vk = select_llama_release_from_list(releases, "vulkan")
     assert tag_vk == "b13026"
     assert urls_vk == ["https://example.test/vulkan.zip"]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "installed", "exit_code"),
+    [("cpu", "cpu", 0), ("vulkan", "vulkan", 0), ("cpu", "vulkan", 1), ("vulkan", "cpu", 1)],
+)
+def test_config_check_verifies_recorded_llama_fallback(monkeypatch, tmp_path, capsys, recorded, installed, exit_code) -> None:
+    ffmpeg = tmp_path / "ffmpeg.exe"
+    llama = tmp_path / "llama-server.exe"
+    for path in (ffmpeg, llama, tmp_path / f"ggml-{installed}.dll"):
+        path.touch()
+    monkeypatch.setattr(config, "FFMPEG", ffmpeg)
+    monkeypatch.setattr(config, "LLAMA_SERVER", llama)
+    monkeypatch.setattr(config, "configure_env", lambda: None)
+    monkeypatch.setattr(config, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(config, "detect_gpu_info", lambda: GpuInfo("RTX 4060", 8192, 8, 9, True))
+    monkeypatch.setattr(config, "load_local_config", lambda: {"llama_backend": recorded})
+    monkeypatch.setattr(config, "__import__", lambda pkg: None, raising=False)
+    monkeypatch.setattr(
+        config.subprocess, "run",
+        lambda args, **_: SimpleNamespace(returncode=0, stdout=f"version info from {args[0]}", stderr=""),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["config", "--check", "--profile", "rtx-mid", "--skip-models", "--redact"]
+    )
+
+    assert config.main() == exit_code
+    output = capsys.readouterr().out
+    assert str(tmp_path) not in output and sys.executable not in output
+    if exit_code == 0:
+        assert f"WARNING: llama-server backend fallback to {recorded} (profile prefers cuda)." in output
+        assert "ALL CHECKS PASSED." in output
+    else:
+        assert "llama-server backend mismatch with config.local.json" in output
+
+
+def test_config_check_redacts_missing_asset_and_import_details(monkeypatch, tmp_path, capsys) -> None:
+    monkeypatch.setattr(config, "FFMPEG", tmp_path / "ffmpeg.exe")
+    monkeypatch.setattr(config, "configure_env", lambda: None)
+    monkeypatch.setattr(config, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(config, "detect_gpu_info", lambda: GpuInfo("CPU", 0, 0, 0, False))
+
+    def broken_import(pkg):
+        raise ImportError(f"Broken import of {pkg} at {tmp_path}")
+
+    monkeypatch.setattr(config, "__import__", broken_import, raising=False)
+    assert config.run_checks("lite", skip_models=True) == 1
+    assert str(tmp_path) in capsys.readouterr().out
+    assert config.run_checks("lite", skip_models=True, redact=True) == 1
+    output = capsys.readouterr().out
+    assert str(tmp_path) not in output and sys.executable not in output
+    assert "Missing/broken package torch: ImportError" in output
+    assert "ffmpeg missing" in output
+
+    def fail_setup():
+        raise OSError(f"Cannot open {tmp_path}")
+
+    monkeypatch.setattr(config, "configure_env", fail_setup)
+    monkeypatch.setattr(sys, "argv", ["config", "--check", "--redact"])
+    assert config.main() == 1
+    output = capsys.readouterr().out
+    assert str(tmp_path) not in output
+    assert "Environment check stopped: OSError" in output
+
+
+@pytest.mark.parametrize(("requested", "actual"), [("cuda", "vulkan"), ("vulkan", "cpu")])
+def test_select_llama_release_reports_fallback_backend(requested, actual) -> None:
+    url = f"https://example.test/{actual}.zip"
+    assets = [{"name": f"llama-test-bin-win-{actual}-x64.zip", "browser_download_url": url}]
+    assert downloader.select_llama_release_assets_with_backend(assets, requested) == (actual, [url])
+
+
+@pytest.fixture
+def downloader_install(monkeypatch, tmp_path):
+    install = tmp_path / "llama"
+    install.mkdir()
+    server = install / "llama-server.exe"
+    server.write_bytes(b"previous server")
+    (install / "ggml-vulkan.dll").write_bytes(b"previous backend")
+    (install / "notes.txt").write_text("keep", encoding="utf-8")
+    ffmpeg = tmp_path / "ffmpeg.exe"
+    ffmpeg.touch()
+    config_file = tmp_path / "config.local.json"
+    config_file.write_text('{"profile": "gtx-low", "llama_backend": "vulkan", "keep": true}\n', encoding="utf-8")
+    monkeypatch.setattr(config, "LOCAL_CONFIG_PATH", config_file)
+    monkeypatch.setattr(downloader, "LOCAL_CONFIG_PATH", config_file)
+    monkeypatch.setattr(downloader, "LLAMA_DIR", install)
+    monkeypatch.setattr(downloader, "LLAMA_SERVER", server)
+    monkeypatch.setattr(downloader, "FFMPEG", ffmpeg)
+    monkeypatch.setattr(downloader, "detect_gpu_info", lambda: GpuInfo("RTX 4060", 8192, 8, 9, True))
+    monkeypatch.setattr(sys, "argv", ["downloader", "--profile", "rtx-mid"])
+
+    cpu_asset = {"name": "llama-test-bin-win-cpu-x64.zip", "browser_download_url": "https://example.test/cpu.zip"}
+    releases = [{"tag_name": "test", "assets": [cpu_asset]}]
+    monkeypatch.setattr(downloader, "urlopen", lambda *_args, **_kwargs: BytesIO(json.dumps(releases).encode()))
+
+    def fetch(url, dest):
+        assert url == cpu_asset["browser_download_url"]
+        with zipfile.ZipFile(dest, "w") as archive:
+            archive.writestr("bin/llama-server.exe", b"new CPU server")
+            archive.writestr("bin/ggml-cpu.dll", b"new backend")
+
+    monkeypatch.setattr(downloader, "_download_file", fetch)
+    monkeypatch.setattr(downloader, "download_models", lambda _plan: None)
+    monkeypatch.setattr(downloader.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(returncode=0))
+    return server, config_file
+
+
+def test_downloader_does_not_mislabel_cpu_as_cuda(monkeypatch, downloader_install) -> None:
+    server, config_file = downloader_install
+    old_config = config_file.read_bytes()
+
+    def models(plan):
+        assert plan["llama_backend"] == "cuda"
+        assert config_file.read_bytes() == old_config
+        assert server.read_bytes() == b"previous server"
+
+    monkeypatch.setattr(downloader, "download_models", models)
+    assert downloader.main() == 0
+    assert json.loads(config_file.read_bytes()) == {"profile": "rtx-mid", "llama_backend": "cpu", "keep": True}
+    assert server.read_bytes() == b"new CPU server"
+    assert {file.name for file in server.parent.iterdir()} == {server.name, "ggml-cpu.dll", "notes.txt"}
+
+
+def test_downloader_replaces_mislabeled_cuda_install(downloader_install) -> None:
+    server, config_file = downloader_install
+    config_file.write_text('{"profile": "rtx-mid", "llama_backend": "cuda", "keep": true}\n', encoding="utf-8")
+    (server.parent / "ggml-vulkan.dll").unlink()
+    (server.parent / "ggml-cpu-haswell.dll").touch()
+
+    assert downloader.main() == 0
+    assert server.read_bytes() == b"new CPU server"
+    assert json.loads(config_file.read_bytes()) == {"profile": "rtx-mid", "llama_backend": "cpu", "keep": True}
+    assert not (server.parent / "ggml-cpu-haswell.dll").exists()
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "os-error"])
+def test_downloader_staged_version_failure_preserves_install_and_config(monkeypatch, downloader_install, failure) -> None:
+    server, config_file = downloader_install
+    old_config = config_file.read_bytes()
+    old_install = {file.name: file.read_bytes() for file in server.parent.iterdir()}
+    checked = []
+
+    def verify(command, *, cwd, capture_output, timeout):
+        staged = cwd / server.name
+        assert cwd != server.parent
+        assert command == [str(staged), "--version"]
+        assert staged.read_bytes() == b"new CPU server"
+        assert (cwd / "ggml-cpu.dll").is_file()
+        assert capture_output and timeout == 10
+        assert server.read_bytes() == old_install[server.name]
+        assert config_file.read_bytes() == old_config
+        checked.append(staged)
+        if failure == "os-error":
+            raise OSError("missing DLL")
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(downloader.subprocess, "run", verify)
+    with pytest.raises(RuntimeError, match="Staged llama-server --version"):
+        downloader.main()
+    assert len(checked) == 1
+    assert config_file.read_bytes() == old_config
+    assert {file.name: file.read_bytes() for file in server.parent.iterdir()} == old_install
+
+
+@pytest.mark.parametrize("failure", ["models", "archive", "swap", "config"])
+def test_downloader_failure_preserves_previous_install(monkeypatch, downloader_install, failure) -> None:
+    server, config_file = downloader_install
+    old_config = config_file.read_bytes()
+    old_install = {file.name: file.read_bytes() for file in server.parent.iterdir()}
+
+    def fail(*_args):
+        raise OSError("simulated failure")
+
+    if failure == "config":
+        replace = Path.replace
+
+        def fail_commit(path, target):
+            if target == config_file:
+                fail()
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", fail_commit)
+    elif failure == "swap":
+        rename = Path.rename
+
+        def fail_install(path, target):
+            if path.name == "stage":
+                fail()
+            return rename(path, target)
+
+        monkeypatch.setattr(Path, "rename", fail_install)
+    else:
+        target = {"models": "download_models", "archive": "_download_file"}[failure]
+        monkeypatch.setattr(downloader, target, fail)
+
+    with pytest.raises(OSError, match="simulated failure"):
+        downloader.main()
+    assert config_file.read_bytes() == old_config
+    assert {file.name: file.read_bytes() for file in server.parent.iterdir()} == old_install

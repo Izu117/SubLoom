@@ -28,11 +28,16 @@ class Pcm16kWorkletProcessor extends AudioWorkletProcessor {
         this.lastSample = 0.0;
         this.outOffset = 0;
       } else if (cmd === "flush") {
+        const stopped = event.data.stop === true;
+        if (stopped) {
+          this.stopped = true;
+        }
         if (this.outOffset > 0) {
           const tail = new Int16Array(this.outBuffer.subarray(0, this.outOffset));
           this.port.postMessage(tail.buffer, [tail.buffer]);
           this.outOffset = 0;
         }
+        this.port.postMessage({ type: "flushed", stopped });
       }
     };
   }

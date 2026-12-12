@@ -30,15 +30,24 @@
   let suppressTrackChange = false;
 
   // Fast-path CC gating state
+  let ccVideo = null;
+  let ccIntersection = null;
+  let ccIntersectedArea = 0;
+  let ccOwned = false;
   let ccActive = false;
+  let reportedArea = 0;
+  let ccReport = Promise.resolve();
   let html5CcCount = 0;
   let ytCcActive = false;
   let ccCooldownUntil = 0;
-  let lastCcSent = "";
+  let lastTrackCues = new WeakMap();
   let ytObserver = null;
   let ytPlayerObserved = null;
   let ytPending = "";
   let ytLastSent = "";
+  let ytLastSentAt = 0;
+  let ytLastSegments = [];
+  let ytLastRendered = "";
   let ytDebounceTimer = null;
   let ytMaxWaitTimer = null;
   let ytWatchdogTimer = null;
@@ -260,30 +269,30 @@
     boxEl.addEventListener("pointercancel", endDrag);
   }
 
-  function findPrimaryVideo() {
-    if (!isTopFrame) {
-      return null;
-    }
+  function visibleVideoArea(video) {
     const vw = window.innerWidth || document.documentElement.clientWidth || 0;
     const vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    if (vw <= 0 || vh <= 0) {
-      return null;
+    const rect = video.getBoundingClientRect();
+    const style = getComputedStyle(video);
+    if (rect.width < 180 || rect.height < 100 || style.visibility !== "visible" ||
+        Number(style.opacity) === 0 || video.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
+      return 0;
     }
+    const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+    return visW * visH;
+  }
+
+  function findPrimaryVideo(playingOnly = false) {
     let best = null;
     let bestScore = -1;
     for (const video of document.querySelectorAll("video")) {
-      const rect = video.getBoundingClientRect();
-      if (rect.width < 180 || rect.height < 100) {
-        continue;
-      }
-      const visW = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
-      const visH = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
-      const visArea = visW * visH;
-      if (visArea < 16000) {
-        continue;
-      }
+      const visArea = visibleVideoArea(video);
       const playing = !video.paused && !video.ended && video.readyState >= 2;
       const audible = !video.muted && video.volume > 0;
+      if (visArea < 16000 || (playingOnly && (!playing || !audible))) {
+        continue;
+      }
       const score = visArea + (playing ? 1e9 : 0) + (audible ? 1e8 : 0);
       if (score > bestScore) {
         bestScore = score;
@@ -459,24 +468,30 @@
   }
 
   function updateCcGate() {
-    const shouldBeActive = isActive && currentSettings.fastPathCc !== false && (html5CcCount > 0 || ytCcActive);
-    if (shouldBeActive !== ccActive) {
-      if (!shouldBeActive) {
-        ccCooldownUntil = Date.now() + 1500;
-      }
-      ccActive = shouldBeActive;
-      chrome.runtime.sendMessage({ type: "CC_STATUS", active: ccActive }).catch(() => {});
+    const area = isActive && ccVideo && ccIntersectedArea >= 16000 ? Math.round(ccIntersectedArea) : 0;
+    const active = area > 0 && currentSettings.fastPathCc !== false && (html5CcCount > 0 || ytCcActive);
+    if (area === reportedArea && active === ccActive) {
+      return;
     }
+    if (ccActive && !active) {
+      ccCooldownUntil = Date.now() + 1500;
+    }
+    reportedArea = area;
+    ccActive = active;
+    ccReport = chrome.runtime.sendMessage({ type: "CC_STATUS", area, active }).catch(() => {});
   }
 
   function sendCcCaption(text, lang) {
     const clean = (text || "").trim();
-    if (!clean || clean === lastCcSent) {
+    if (!clean) {
       return;
     }
-    lastCcSent = clean;
-    updateCcGate();
-    chrome.runtime.sendMessage({ type: "CC_CAPTION", text: clean, lang: lang || null }).catch(() => {});
+    const video = ccVideo;
+    ccReport.then(() => {
+      if (ccOwned && ccActive && ccVideo === video) {
+        chrome.runtime.sendMessage({ type: "CC_CAPTION", text: clean, lang: lang || null }).catch(() => {});
+      }
+    });
   }
 
   function extractCueText(cue) {
@@ -518,35 +533,35 @@
     }
   }
 
+  function canUseCaptionTracks(video) {
+    return video === ccVideo && document.pictureInPictureElement !== video &&
+      !(isYouTube && video.closest(".ad-showing"));
+  }
+
   function evaluateVideoTracks(video) {
     if (!video || !video.textTracks) {
       return;
     }
-    const isPip = document.pictureInPictureElement === video;
-    const enableFastPath = isActive && currentSettings.fastPathCc !== false && !isPip;
+    const enableFastPath = ccOwned && currentSettings.fastPathCc !== false && canUseCaptionTracks(video);
     if (!enableFastPath) {
       restoreHiddenTracks(video);
-      return;
     }
 
     suppressTrackChange = true;
     try {
       for (const track of video.textTracks) {
         const isSub = track.kind === "subtitles" || track.kind === "captions";
-        if (!isSub) {
-          continue;
-        }
-        if (track.mode === "showing") {
-          hiddenTrackModes.set(track, "showing");
-          track.mode = "hidden";
-          bindTextTrack(track);
-        } else if (hiddenTrackModes.has(track)) {
+        if (!isSub || track.mode === "disabled") {
           if (track.mode === "disabled") {
             hiddenTrackModes.delete(track);
-          } else {
-            bindTextTrack(track);
           }
+          continue;
         }
+        if (enableFastPath && track.mode === "showing") {
+          hiddenTrackModes.set(track, "showing");
+          track.mode = "hidden";
+        }
+        bindTextTrack(video, track);
       }
     } finally {
       suppressTrackChange = false;
@@ -555,18 +570,12 @@
 
   function recountHtml5Cc() {
     let count = 0;
-    if (isActive && currentSettings.fastPathCc !== false) {
-      for (const video of document.querySelectorAll("video")) {
-        if (document.pictureInPictureElement === video || !video.textTracks) {
-          continue;
-        }
-        for (const track of video.textTracks) {
-          if (
-            (track.kind === "subtitles" || track.kind === "captions") &&
-            (track.mode === "showing" || (track.mode === "hidden" && hiddenTrackModes.has(track)))
-          ) {
-            count += 1;
-          }
+    if (ccVideo?.textTracks && canUseCaptionTracks(ccVideo)) {
+      for (const track of ccVideo.textTracks) {
+        if ((track.kind === "subtitles" || track.kind === "captions") &&
+            (track.mode === "showing" || (track.mode === "hidden" &&
+              (hiddenTrackModes.has(track) || track.activeCues?.length > 0)))) {
+          count += 1;
         }
       }
     }
@@ -574,36 +583,34 @@
     updateCcGate();
   }
 
-  function bindTextTrack(track) {
-    if (!track || boundTracks.has(track)) {
+  function sendActiveCues(video, track) {
+    if (!ccOwned || !ccActive || !canUseCaptionTracks(video) || video.paused || video.ended || track.mode === "disabled") {
+      return;
+    }
+    const cues = Array.from(track.activeCues || [], (cue) => [cue.startTime, cue.endTime, extractCueText(cue)])
+      .filter((cue) => cue[2]);
+    if (!cues.length) {
+      return;
+    }
+    const key = JSON.stringify(cues);
+    if (lastTrackCues.get(track) === key) {
+      return;
+    }
+    lastTrackCues.set(track, key);
+    sendCcCaption(Array.from(new Set(cues.map((cue) => cue[2]))).join(" "), track.language);
+  }
+
+  function bindTextTrack(video, track) {
+    if (boundTracks.has(track)) {
       return;
     }
     boundTracks.add(track);
     track.addEventListener("cuechange", () => {
-      if (!isActive || currentSettings.fastPathCc === false) {
+      if (video !== ccVideo || !isActive || currentSettings.fastPathCc === false) {
         return;
       }
-      let cues = null;
-      try {
-        cues = track.activeCues;
-      } catch (_) {
-        return;
-      }
-      if (!cues || cues.length === 0) {
-        return;
-      }
-      const seen = new Set();
-      const parts = [];
-      for (let i = 0; i < cues.length; i += 1) {
-        const txt = extractCueText(cues[i]);
-        if (txt && !seen.has(txt)) {
-          seen.add(txt);
-          parts.push(txt);
-        }
-      }
-      if (parts.length > 0) {
-        sendCcCaption(parts.join(" "), track.language || "");
-      }
+      recountHtml5Cc();
+      sendActiveCues(video, track);
     });
   }
 
@@ -640,15 +647,26 @@
     clearYtTimers();
     const txt = ytPending.trim();
     ytPending = "";
-    if (!txt || txt === ytLastSent) {
+    if (!txt || (txt === ytLastSent && Date.now() - ytLastSentAt < 400)) {
       return;
     }
     ytLastSent = txt;
+    ytLastSentAt = Date.now();
     sendCcCaption(txt, "");
   }
 
-  function stopYouTubeCcObserver() {
+  function deactivateYouTubeCc() {
     clearYtTimers();
+    ytPending = "";
+    ytLastSent = "";
+    ytLastRendered = "";
+    ytLastSegments = [];
+    ytCcActive = false;
+    setYouTubeHideStyle(false);
+    updateCcGate();
+  }
+
+  function stopYouTubeCcObserver() {
     if (ytWatchdogTimer) {
       clearInterval(ytWatchdogTimer);
       ytWatchdogTimer = null;
@@ -658,11 +676,7 @@
       ytObserver = null;
     }
     ytPlayerObserved = null;
-    ytPending = "";
-    ytLastSent = "";
-    ytCcActive = false;
-    setYouTubeHideStyle(false);
-    updateCcGate();
+    deactivateYouTubeCc();
   }
 
   function getActiveYouTubePlayer() {
@@ -705,28 +719,11 @@
       const checkWatchdog = () => {
         const activePlayer = ytPlayerObserved;
         if (!activePlayer || !activePlayer.isConnected) {
-          if (ytCcActive) {
-            ytCcActive = false;
-            setYouTubeHideStyle(false);
-            clearYtTimers();
-            ytPending = "";
-            updateCcGate();
-          }
+          deactivateYouTubeCc();
           return;
         }
-        const ccBtn = activePlayer.querySelector(".ytp-subtitles-button");
-        const pressed = ccBtn ? ccBtn.getAttribute("aria-pressed") === "true" : true;
-        const video = activePlayer.querySelector("video");
-        if (!pressed && ytCcActive) {
-          ytCcActive = false;
-          setYouTubeHideStyle(false);
-          clearYtTimers();
-          ytPending = "";
-          updateCcGate();
-          return;
-        }
-        const hasLiveSegments = activePlayer.querySelectorAll(".ytp-caption-window-container .ytp-caption-segment").length > 0;
-        if (ytCcActive && video && !video.paused && !hasLiveSegments && Date.now() - ytLastMutationAt > 30000) {
+        inspectYouTubeCaptions(activePlayer);
+        if (ytCcActive && Date.now() - ytLastMutationAt > 8000) {
           ytCcActive = false;
           setYouTubeHideStyle(false);
           updateCcGate();
@@ -738,29 +735,19 @@
   }
 
   function inspectYouTubeCaptions(player) {
-    if (!player || !isActive || currentSettings.fastPathCc === false) {
-      return;
-    }
-    if (player.classList.contains("ad-showing")) {
+    if (!player || !ccOwned || !ccVideo || !player.contains(ccVideo) || ccVideo.paused ||
+        player.classList.contains("ad-showing") || currentSettings.fastPathCc === false) {
+      deactivateYouTubeCc();
       return;
     }
     const ccBtn = player.querySelector(".ytp-subtitles-button");
     const ccPressed = ccBtn ? ccBtn.getAttribute("aria-pressed") === "true" : true;
     if (!ccPressed) {
-      if (ytCcActive) {
-        ytCcActive = false;
-        setYouTubeHideStyle(false);
-        clearYtTimers();
-        ytPending = "";
-        updateCcGate();
-      }
+      deactivateYouTubeCc();
       return;
     }
 
-    const segments = player.querySelectorAll(".ytp-caption-window-container .ytp-caption-segment");
-    if (!segments || segments.length === 0) {
-      return;
-    }
+    const segments = Array.from(player.querySelectorAll(".ytp-caption-window-container .ytp-caption-segment"));
     const parts = [];
     for (let i = 0; i < segments.length; i += 1) {
       const t = (segments[i].textContent || "").replace(/\s+/g, " ").trim();
@@ -770,16 +757,31 @@
     }
     const text = parts.join(" ").trim();
     if (!text) {
+      if (ytPending) {
+        flushYtPending();
+      }
+      ytLastSent = "";
+      ytLastRendered = "";
+      ytLastSegments = [];
       return;
     }
+    if (text === ytLastRendered && segments.length === ytLastSegments.length &&
+        segments.every((segment, i) => segment === ytLastSegments[i])) {
+      return;
+    }
+    if (Date.now() < ccCooldownUntil) {
+      return;
+    }
+    ytLastRendered = text;
+    ytLastSegments = segments;
     ytLastMutationAt = Date.now();
 
-    if (!ytCcActive && Date.now() >= ccCooldownUntil) {
+    if (!ytCcActive) {
       ytCcActive = true;
       setYouTubeHideStyle(true);
       updateCcGate();
     }
-    if (!ytCcActive || text === ytLastSent || text === ytPending) {
+    if (!ytCcActive || text === ytPending) {
       return;
     }
 
@@ -796,8 +798,33 @@
     }
   }
 
-  function isEligibleActiveVideo(video) {
-    return Boolean(video && !video.muted && video.readyState > 0 && video.clientWidth > 0);
+  function setCcVideo(video) {
+    if (video === ccVideo) {
+      if (isTopFrame && video) {
+        ccIntersectedArea = visibleVideoArea(video);
+      }
+      return;
+    }
+    const previous = ccVideo;
+    ccVideo = video;
+    ccIntersection?.disconnect();
+    ccIntersection = null;
+    ccIntersectedArea = isTopFrame && video ? visibleVideoArea(video) : 0;
+    lastTrackCues = new WeakMap();
+    if (previous) {
+      restoreHiddenTracks(previous);
+    }
+    if (video && !isTopFrame) {
+      // The implicit root clips the media against the embedding page, even across origins.
+      ccIntersection = new IntersectionObserver(([entry]) => {
+        if (ccVideo === video) {
+          const { width, height } = entry.intersectionRect;
+          ccIntersectedArea = entry.isIntersecting && entry.isVisible !== false ? width * height : 0;
+          updateCcGate();
+        }
+      }, { trackVisibility: true, delay: 100, threshold: [0, 0.1, 0.25, 0.5, 0.75, 1] });
+      ccIntersection.observe(video);
+    }
   }
 
   function hookVideoElement(video) {
@@ -806,23 +833,24 @@
     }
     hookedVideos.add(video);
     video.addEventListener("seeked", () => {
-      if (isActive && isEligibleActiveVideo(video)) {
-        lastCcSent = "";
-        ytLastSent = "";
-        ytPending = "";
-        clearYtTimers();
+      if (isActive && ccOwned && video === ccVideo) {
+        lastTrackCues = new WeakMap();
+        deactivateYouTubeCc();
         chrome.runtime.sendMessage({ type: "VIDEO_EVENT", event: "seeked" }).catch(() => {});
       }
     });
     video.addEventListener("pause", () => {
-      if (isActive && !ccActive && isEligibleActiveVideo(video)) {
+      if (isActive && ccOwned && !ccActive && video === ccVideo) {
         chrome.runtime.sendMessage({ type: "VIDEO_EVENT", event: "pause" }).catch(() => {});
       }
+      scheduleScanVideos();
     });
+    for (const event of ["play", "playing", "ended", "volumechange", "loadeddata", "resize"]) {
+      video.addEventListener(event, scheduleScanVideos);
+    }
     video.addEventListener("emptied", () => {
       restoreHiddenTracks(video);
-      lastCcSent = "";
-      recountHtml5Cc();
+      scheduleScanVideos();
     });
     video.addEventListener("enterpictureinpicture", () => {
       restoreHiddenTracks(video);
@@ -850,11 +878,18 @@
   }
 
   function scanVideos() {
+    const previousVideo = ccVideo;
+    setCcVideo(findPrimaryVideo(true));
     for (const video of document.querySelectorAll("video")) {
       hookVideoElement(video);
       evaluateVideoTracks(video);
     }
     recountHtml5Cc();
+    if (previousVideo !== ccVideo) {
+      for (const track of ccVideo?.textTracks || []) {
+        sendActiveCues(ccVideo, track);
+      }
+    }
     if (isYouTube && isTopFrame) {
       inspectYouTubePlayer();
     }
@@ -883,10 +918,15 @@
       }
       scanVideos();
       if (!observer && document.documentElement) {
-        observer = new MutationObserver(() => {
-          scheduleScanVideos();
+        observer = new MutationObserver((changes) => {
+          if (changes.some(({ type, target }) => type === "childList" ||
+              target.tagName === "VIDEO" || (ccVideo && target.contains(ccVideo)))) {
+            scheduleScanVideos();
+          }
         });
-        observer.observe(document.documentElement, { childList: true, subtree: true });
+        observer.observe(document.documentElement, {
+          childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "hidden"]
+        });
       }
     } else {
       if (scanTimer) {
@@ -897,9 +937,10 @@
         restoreHiddenTracks(video);
       }
       html5CcCount = 0;
+      setCcVideo(null);
       stopYouTubeCcObserver();
-      lastCcSent = "";
-      ccActive = false;
+      ccOwned = false;
+      updateCcGate();
 
       if (isTopFrame) {
         bindAnchorVideo(null);
@@ -929,12 +970,13 @@
     window.addEventListener("scroll", schedulePositionOverlay, { passive: true });
     window.addEventListener("resize", schedulePositionOverlay, { passive: true });
   }
+  window.addEventListener("scroll", scheduleScanVideos, { passive: true });
+  window.addEventListener("resize", scheduleScanVideos, { passive: true });
 
   window.addEventListener("pagehide", () => {
-    if (ccActive) {
-      ccActive = false;
-      chrome.runtime.sendMessage({ type: "CC_STATUS", active: false }).catch(() => {});
-    }
+    setCcVideo(null);
+    ccOwned = false;
+    updateCcGate();
   });
 
   window.addEventListener("pageshow", (event) => {
@@ -955,6 +997,22 @@
       setActive(Boolean(msg.visible));
       if (isTopFrame) {
         applyStyleSettings();
+      }
+      return;
+    }
+
+    if (msg.type === "CC_OWNER") {
+      ccOwned = isActive && Boolean(msg.owned);
+      lastTrackCues = new WeakMap();
+      if (ccVideo) {
+        evaluateVideoTracks(ccVideo);
+        recountHtml5Cc();
+        for (const track of ccVideo.textTracks || []) {
+          sendActiveCues(ccVideo, track);
+        }
+      }
+      if (isYouTube && isTopFrame) {
+        inspectYouTubePlayer();
       }
       return;
     }

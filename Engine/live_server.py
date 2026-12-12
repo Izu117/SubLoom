@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 import gc
+from http.client import HTTPException as HttpClientError
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,7 @@ from fastapi.responses import FileResponse, JSONResponse
 import numpy as np
 from pydantic import BaseModel
 
+from Engine import __version__
 from Engine.asr import ASR_BACKENDS
 from Engine.asr_guards import (
     clean_qwen_artifacts,
@@ -39,7 +41,9 @@ from Engine.config import (
     LLAMA_SERVER,
     ROOT,
     configure_env,
+    detect_installed_llama_backends,
     get_active_profile,
+    load_local_config,
     register_cuda_dlls,
     resolve_llm_path,
     resolve_profile_flags,
@@ -58,6 +62,12 @@ from Engine.offline_jobs import (
 from Engine.translate import JsonChatClient
 
 _QWEN_HINT_MAP = {"ja": "Japanese", "ko": "Korean", "zh": "Chinese", "en": "English"}
+_LOCAL_TRANSLATOR_ERROR = {
+    "code": "local_translator_unavailable",
+    "message": "Local translation is unavailable. Check the local model and llama-server installation, or explicitly select an online backend.",
+}
+_VRAM_TTL_SEC = 4.0
+_FLUSH_TIMEOUT_SEC = 5.0
 WEB_DIR = Path(__file__).resolve().parent / "web"
 _UI_ASSETS: dict[str, tuple[Path, str]] = {
     "app.css": (WEB_DIR / "app.css", "text/css; charset=utf-8"),
@@ -91,6 +101,7 @@ class TranslateTextRequest(BaseModel):
     pronouns: str = ""
     lang: str | None = None
     translator_backend: str | None = None
+    online_translation: bool | None = None
 
 
 def query_vram_mb() -> dict[str, int | None]:
@@ -212,10 +223,7 @@ class LiveAsrEngine:
             self._torch.cuda.empty_cache()
 
     def warmup(self) -> None:
-        try:
-            self.transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32), "ja")
-        except Exception:
-            pass
+        self.transcribe(np.zeros(SAMPLE_RATE // 2, dtype=np.float32), "ja")
 
     def transcribe(self, audio_f32: np.ndarray, source_lang: str) -> tuple[str, str, int]:
         if self._model is None:
@@ -305,9 +313,11 @@ def create_app(
     default_translator: str = "local",
     google_client: GoogleFreeTranslator | None = None,
 ) -> FastAPI:
+    if default_translator == "external":
+        default_translator = "openai"
     if default_translator not in VALID_TRANSLATOR_BACKENDS:
         raise ValueError(f"Unsupported default translator: {default_translator}")
-    app = FastAPI(title="SubLoom Live Server", version="1.3.0", lifespan=lifespan)
+    app = FastAPI(title="SubLoom Live Server", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=r"^(chrome-extension://[a-z0-9-]+|extension://[a-z0-9-]+|https?://(127\.0\.0\.1|localhost)(:\d+)?)$",
@@ -316,7 +326,10 @@ def create_app(
     )
 
     app.state.asr_engine = asr_engine
+    app.state.asr_status = "ready" if asr_engine is not None else "starting"
     app.state.llm_client = llm_client
+    app.state.llm_health_check = getattr(llm_client, "request", None) if default_translator == "local" else None
+    app.state.local_healthy = True
     info = server_info or ServerRuntimeInfo(
         hardware_profile="rtx-high",
         asr_name="mock-asr",
@@ -329,7 +342,9 @@ def create_app(
         info,
         translator_backend=default_translator,
         available_translators=available,
-        online_translation=default_translator == "google" or info.online_translation,
+        online_translation=default_translator == "google" or (
+            default_translator == "openai" and bool(getattr(llm_client, "online", info.online_translation))
+        ),
     )
     app.state.gpu_lock = asyncio.Lock()
     app.state.gpu_thread_lock = threading.Lock()
@@ -341,6 +356,31 @@ def create_app(
     app.state.job_manager = job_manager or OfflineJobManager()
     google = google_client if google_client is not None else GoogleFreeTranslator()
 
+    vram: dict[str, int | None] = dict.fromkeys(("vram_used_mb", "vram_total_mb", "vram_free_mb"))
+    vram_updated = float("-inf")
+    vram_refresh: asyncio.Task[None] | None = None
+
+    async def _refresh_vram() -> None:
+        nonlocal vram_updated
+        vram.update(await asyncio.to_thread(query_vram_mb))
+        vram_updated = time.monotonic()
+
+    async def _refresh_local_health() -> None:
+        check = app.state.llm_health_check
+        if check is None:
+            return
+        try:
+            response = await asyncio.to_thread(check, "/health", timeout=1)
+            app.state.local_healthy = response.get("status") == "ok"
+        except (OSError, ValueError, RuntimeError, AttributeError, HttpClientError):
+            app.state.local_healthy = False
+
+    def _available_translators() -> list[str]:
+        return [
+            backend for backend in app.state.server_info.available_translators
+            if backend != "local" or app.state.local_healthy
+        ]
+
     def _resolve_translator(requested: Any) -> str:
         if requested is None:
             requested = "auto"
@@ -349,33 +389,54 @@ def create_app(
         backend = requested.strip().lower()
         if backend == "auto":
             backend = default_translator
+        if backend == "external":
+            backend = "openai"
         if backend not in VALID_TRANSLATOR_BACKENDS:
             raise HTTPException(status_code=400, detail=f"Unsupported translator_backend: {requested}")
-        if backend not in app.state.server_info.available_translators:
+        if backend not in _available_translators():
+            if backend == default_translator == "local":
+                raise HTTPException(status_code=503, detail=_LOCAL_TRANSLATOR_ERROR)
             raise HTTPException(status_code=503, detail=f"Translator '{backend}' is unavailable. Choose an available translator or restart the server with that backend.")
         return backend
 
-    def _build_health_payload() -> dict[str, Any]:
+    async def _build_health_payload() -> dict[str, Any]:
+        nonlocal vram_refresh
+        if time.monotonic() - vram_updated >= _VRAM_TTL_SEC and (vram_refresh is None or vram_refresh.done()):
+            vram_refresh = asyncio.create_task(_refresh_vram())
+        await _refresh_local_health()
         info: ServerRuntimeInfo = app.state.server_info
+        available = _available_translators()
+        translator_ready = default_translator in available
+        asr_status = app.state.asr_status
+        status = "starting" if asr_status == "starting" else (
+            "ok" if asr_status == "ready" and translator_ready else "degraded"
+        )
+        effective = default_translator if translator_ready else (
+            "local_unavailable" if default_translator == "local" else "unavailable"
+        )
         return {
-            "status": "ok" if app.state.asr_engine and default_translator in info.available_translators else "starting",
+            "status": status,
             "service": "subloom",
             "gpu_name": info.gpu_name or ("CPU / Unknown GPU" if info.llama_backend == "cpu" else ""),
             "hardware_profile": info.hardware_profile,
             "llama_backend": info.llama_backend,
             "asr": info.asr_name,
+            "asr_status": asr_status,
+            "asr_ready": asr_status == "ready",
             "llm": info.llm_name,
             "llm_profile": info.llm_profile,
             "gpu_layers": info.gpu_layers,
             "translator_backend": info.translator_backend,
-            "available_translators": info.available_translators,
-            "online_translation": info.online_translation,
+            "effective_translator": effective,
+            "available_translators": available,
+            "online_translation": translator_ready and info.online_translation,
+            **({"translation_error": _LOCAL_TRANSLATOR_ERROR} if effective == "local_unavailable" else {}),
             "active_sessions": app.state.active_sessions,
             "offline_jobs_active": app.state.job_manager.active_count(),
             "uptime_sec": int(max(0.0, time.time() - app.state.started_at)),
             "supported_source_langs": list(VALID_SOURCE_LANGS),
             "supported_target_langs": list(VALID_TARGET_LANGS),
-            **query_vram_mb(),
+            **vram,
         }
 
     @app.get("/", include_in_schema=False)
@@ -396,14 +457,16 @@ def create_app(
         return FileResponse(path, media_type=media_type)
 
     @app.get("/health")
+    @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return _build_health_payload()
+        return await _build_health_payload()
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
+        health_data = await _build_health_payload()
         sessions_list = sorted(app.state.sessions.values(), key=lambda s: s["connected_at"], reverse=True)
         return {
-            **_build_health_payload(),
+            **health_data,
             "sessions": sessions_list,
             "jobs": app.state.job_manager.list_jobs(),
             "supported_extensions": list(ALLOWED_OFFLINE_EXTENSIONS),
@@ -516,7 +579,16 @@ def create_app(
     async def translate_text(req: TranslateTextRequest, request: Request) -> dict[str, Any]:
         if not _is_allowed_origin(request.headers.get("origin")):
             raise HTTPException(status_code=403, detail="Origin not allowed")
+        preferred = (req.translator_backend or "auto").strip().lower()
+        if preferred == "local" or (preferred == "auto" and default_translator == "local"):
+            await _refresh_local_health()
         backend = _resolve_translator(req.translator_backend)
+        online = backend == "google" or (backend == "openai" and app.state.server_info.online_translation)
+        if req.online_translation is not None and req.online_translation != online:
+            raise HTTPException(status_code=409, detail={
+                "code": "translation_route_changed",
+                "message": "Translation privacy settings changed. Check the current route and try again.",
+            })
         norm_src = req.source_lang.strip().lower()
         norm_tgt = req.target_lang.strip().lower()
         if norm_src not in VALID_SOURCE_LANGS:
@@ -546,10 +618,11 @@ def create_app(
             await websocket.close(code=1008)
             return
         await websocket.accept()
+        await _refresh_local_health()
         engine: AsrEngineProtocol | None = app.state.asr_engine
         client: JsonChatClient | None = app.state.llm_client
         info: ServerRuntimeInfo = app.state.server_info
-        if engine is None or default_translator not in info.available_translators:
+        if engine is None or app.state.asr_status != "ready":
             await websocket.send_json({"type": "error", "message": "Server models are not loaded."})
             await websocket.close(code=1013)
             return
@@ -576,7 +649,8 @@ def create_app(
             pending_draft: tuple[np.ndarray, int, str] | None = None
             draft_buf = HypothesisBuffer()
             drafts_enabled = True
-            backend_rejected = False
+            # An unavailable default must never handle media before explicit configuration.
+            backend_rejected = default_translator not in _available_translators()
             session_gen = 0
             next_cue_id = 1
             backlog_notice = False
@@ -591,7 +665,7 @@ def create_app(
                     "source_lang": translator.source_lang,
                     "target_lang": translator.target_lang,
                     "translator_backend": translator.translator_backend,
-                    "available_translators": info.available_translators,
+                    "available_translators": _available_translators(),
                     "supported_source_langs": list(VALID_SOURCE_LANGS),
                     "supported_target_langs": list(VALID_TARGET_LANGS),
                     "drafts": drafts_enabled,
@@ -601,6 +675,23 @@ def create_app(
             async def _send_safe(payload: dict[str, Any]) -> None:
                 with suppress(Exception):
                     await websocket.send_json(payload)
+
+            def _reset_session_barrier() -> None:
+                nonlocal session_gen, pending_draft, backlog_notice
+                translator.reset_context()
+                session_gen += 1
+                _drain_queue(work_queue)
+                segmenter.reset()
+                pending_draft = None
+                draft_buf.reset()
+                backlog_notice = False
+                session_meta["state"] = "listening"
+
+            def _work_item(kind: str, payload: Any) -> tuple[Any, ...]:
+                return (
+                    kind, payload, session_gen, translator.source_lang, translator.target_lang,
+                    translator.pronouns, translator.translator_backend, translator.generation,
+                )
 
             def _enqueue(kind: str, payload: Any) -> None:
                 nonlocal backlog_notice, pending_draft
@@ -614,11 +705,14 @@ def create_app(
                         work_queue.task_done()
                         backlog_notice = True
                 with suppress(asyncio.QueueFull):
-                    work_queue.put_nowait(
-                        (kind, payload, session_gen, translator.source_lang, translator.target_lang,
-                         translator.pronouns, translator.translator_backend)
-                    )
+                    work_queue.put_nowait(_work_item(kind, payload))
                 work_ready.set()
+
+            async def _flush_queue() -> None:
+                for seg in segmenter.flush():
+                    await work_queue.put(_work_item("segment", seg))
+                    work_ready.set()
+                await work_queue.join()
 
             def _translate_current(item_gen: int, text: str, **kwargs: Any) -> dict[str, Any] | None:
                 # The item may have been invalidated while waiting for the translation lock.
@@ -633,13 +727,17 @@ def create_app(
                     work_ready.clear()
                     while not work_queue.empty() or pending_draft is not None:
                         if not work_queue.empty():
-                            kind, payload, item_gen, snap_src, snap_tgt, snap_pron, snap_backend = work_queue.get_nowait()
+                            kind, payload, item_gen, snap_src, snap_tgt, snap_pron, snap_backend, snap_gen = (
+                                work_queue.get_nowait()
+                            )
                             try:
                                 if item_gen != session_gen:
                                     continue
                                 if backlog_notice:
                                     backlog_notice = False
                                     await _send_safe({"type": "status", "state": "dropped_backlog"})
+                                    if item_gen != session_gen:
+                                        continue
 
                                 if kind == "segment":
                                     seg: SpeechSegment = payload
@@ -670,6 +768,7 @@ def create_app(
                                                     target_lang_override=snap_tgt,
                                                     pronouns_override=snap_pron,
                                                     expected_backend=snap_backend,
+                                                    expected_generation=snap_gen,
                                                 )
                                     finally:
                                         session_meta["state"] = "listening"
@@ -718,6 +817,7 @@ def create_app(
                                         target_lang_override=snap_tgt,
                                         pronouns_override=snap_pron,
                                         expected_backend=snap_backend,
+                                        expected_generation=snap_gen,
                                     )
                                     if item_gen != session_gen or not tr or not tr.get("text"):
                                         continue
@@ -825,25 +925,26 @@ def create_app(
                     pron_val = ctrl.get("pronouns")
                     req_backend = ctrl.get("translator_backend")
                     backend = None
-                    if req_backend is not None:
+                    if req_backend is not None or (backend_rejected and default_translator not in _available_translators()):
                         try:
                             backend = _resolve_translator(req_backend)
-                        except HTTPException:
+                        except HTTPException as exc:
                             backend_rejected = True
-                            session_gen += 1
-                            pending_draft = None
-                            backlog_notice = False
-                            draft_buf.reset()
-                            _drain_queue(work_queue)
-                            segmenter.reset()
-                            translator.reset_context()
-                            available = ", ".join(info.available_translators)
+                            _reset_session_barrier()
+                            if isinstance(exc.detail, dict):
+                                await _send_safe({"type": "error", **exc.detail})
+                                continue
+                            available = ", ".join(_available_translators())
                             await _send_safe({
                                 "type": "error",
                                 "code": "translator_unavailable",
                                 "message": f"Translator '{req_backend}' is not available on this server (available: {available}).",
                             })
                             continue
+                    backend_changed = backend is not None and backend != translator.translator_backend
+                    if backend_changed:
+                        _reset_session_barrier()
+                        backend_rejected = True
                     if src_val is not None:
                         if not isinstance(src_val, str) or src_val.strip().lower() not in VALID_SOURCE_LANGS:
                             await _send_safe({"type": "error", "message": f"Unsupported source_lang: {src_val}"})
@@ -867,17 +968,13 @@ def create_app(
                         if not np.isfinite(new_threshold):
                             await _send_safe({"type": "error", "message": "Invalid vad_threshold"})
                             continue
-                    prev_tgt = translator.target_lang
-                    prev_backend = translator.translator_backend
+                    previous_languages = (translator.source_lang, translator.target_lang)
                     translator.configure(source_lang=src_val, target_lang=tgt_val, pronouns=pron_val,
                                          translator_backend=backend)
                     if backend is not None:
                         backend_rejected = False
-                    if translator.target_lang != prev_tgt or translator.translator_backend != prev_backend:
-                        session_gen += 1
-                        pending_draft = None
-                        draft_buf.reset()
-                        _drain_queue(work_queue)
+                    if not backend_changed and (translator.source_lang, translator.target_lang) != previous_languages:
+                        _reset_session_barrier()
                     session_meta["source_lang"] = translator.source_lang
                     session_meta["target_lang"] = translator.target_lang
                     session_meta["translator_backend"] = translator.translator_backend
@@ -900,17 +997,19 @@ def create_app(
                         }
                     )
                 elif ctype == "reset":
-                    session_gen += 1
-                    pending_draft = None
-                    draft_buf.reset()
-                    _drain_queue(work_queue)
-                    segmenter.reset()
-                    translator.reset_context()
+                    _reset_session_barrier()
                     await _send_safe({"type": "status", "state": "reset_ok"})
                 elif ctype == "flush":
-                    for seg in segmenter.flush():
-                        _enqueue("segment", seg)
-                    await _send_safe({"type": "status", "state": "flushed"})
+                    pending_draft = None
+                    try:
+                        await asyncio.wait_for(_flush_queue(), timeout=_FLUSH_TIMEOUT_SEC)
+                    except TimeoutError:
+                        await _send_safe({
+                            "type": "error", "code": "flush_timeout",
+                            "message": "Timed out waiting for final subtitles.",
+                        })
+                    else:
+                        await _send_safe({"type": "status", "state": "flushed"})
                 elif ctype == "cc":
                     cc_text = ctrl.get("text", "")
                     cc_lang = ctrl.get("lang")
@@ -947,7 +1046,10 @@ def build_runtime_app(
     llm_url: str | None = None,
     llm_model: str | None = None,
     llm_api_key: str | None = None,
+    allow_online_translation: bool = False,
 ) -> FastAPI:
+    if translator == "external":
+        translator = "openai"
     if llm_url and translator in ("local", "google"):
         raise ValueError(
             f"Conflicting flags: --llm-url cannot be combined with --translator {translator}. "
@@ -959,7 +1061,14 @@ def build_runtime_app(
     asr_backend = asr_override or profile.live_asr
     llm_id = llm_override or profile.live_llm_id
     eff_ctx = ctx_size or profile.live_ctx_size
-    eff_llama_backend = str(flags.get("llama_backend", profile.llama_backend))
+    preferred_backend = str(flags.get("llama_backend", profile.llama_backend))
+    recorded_backend = load_local_config().get("llama_backend")
+    detected_backends = detect_installed_llama_backends(LLAMA_SERVER)
+    eff_llama_backend = next(
+        (backend for backend in (recorded_backend, preferred_backend, "cuda", "vulkan", "cpu")
+         if isinstance(backend, str) and backend in detected_backends),
+        recorded_backend if recorded_backend in ("cuda", "vulkan", "cpu") else preferred_backend,
+    )
     external_client = None
     model_path = None
     default_translator = translator
@@ -974,6 +1083,7 @@ def build_runtime_app(
     elif translator == "google" or (profile.id == "lite" and translator == "auto"):
         default_translator = "google"
     elif translator in ("auto", "local"):
+        default_translator = "local"
         candidate = resolve_llm_path(llm_id)
         if LLAMA_SERVER.is_file() and candidate.is_file():
             default_translator = "local"
@@ -981,9 +1091,8 @@ def build_runtime_app(
         elif translator == "local":
             missing = LLAMA_SERVER.name if not LLAMA_SERVER.is_file() else candidate.name
             raise FileNotFoundError(f"Local translator requires {missing}. Run a full install or choose --translator google.")
-        else:
+        elif allow_online_translation:
             default_translator = "google"
-            print("[live-server] Local translation assets are missing. Using Free Google Translate (online).", flush=True)
     else:
         raise ValueError(f"Unsupported translator: {translator}")
 
@@ -1006,59 +1115,72 @@ def build_runtime_app(
         configure_env()
         register_cuda_dlls()
 
+        app.state.asr_status = "starting"
+        app.state.local_healthy = True
         engine = LiveAsrEngine(
             asr_backend,
             device=str(flags["device"]),
             torch_dtype=str(flags["torch_dtype"]),
             whisper_compute_type=str(flags["whisper_compute_type"]),
         )
+        chat_stack = ExitStack()
         try:
             print(f"[live-server] Profile={profile.id} | Loading ASR '{asr_backend}'...", flush=True)
-            await asyncio.to_thread(engine.load)
-            await asyncio.to_thread(engine.warmup)
+            try:
+                await asyncio.to_thread(engine.load)
+                await asyncio.to_thread(engine.warmup)
+            except Exception as exc:
+                app.state.asr_status = "failed"
+                print(f"[live-server] ASR startup failed ({type(exc).__name__}).", flush=True)
+            else:
+                app.state.asr_engine = engine
+                app.state.asr_status = "ready"
 
             gpu_layers = 0
-            chat_context = nullcontext(external_client)
+            client = external_client
             if model_path is not None:
-                use_gpu = flags["device"] == "cuda"
-                free_gib = get_free_vram_gib() if use_gpu else 0.0
-                if gpu_layers_override is not None and gpu_layers_override >= 0:
-                    gpu_layers = gpu_layers_override
-                else:
-                    gpu_layers = compute_safe_gpu_layers(model_path, free_gib, gpu_available=use_gpu)
-                print(
-                    f"[live-server] Free VRAM: {free_gib:.2f} GiB -> llama-server "
-                    f"({model_path.name}, backend={eff_llama_backend}, layers={gpu_layers}, "
-                    f"flash_attn={flags['flash_attn']}, ctx={eff_ctx})",
-                    flush=True,
-                )
-                chat_context = llama_server(
-                    CACHE_DIR / "live", model_path=model_path, gpu_layers=gpu_layers,
-                    ctx_size=eff_ctx, flash_attn=bool(flags["flash_attn"]), log_name="live_llama.log",
-                )
-
-            with chat_context as client:
-                app.state.asr_engine = engine
-                app.state.llm_client = client
-                app.state.server_info = replace(
-                    info, gpu_layers=gpu_layers,
-                    available_translators=[default_translator, "google"] if client is not None else ["google"],
-                )
-                vram = query_vram_mb()
-                print(
-                    f"[live-server] Ready! Dashboard: http://127.0.0.1:{port} | "
-                    f"Translator: {info.llm_name} | "
-                    f"VRAM: {vram.get('vram_used_mb')} / {vram.get('vram_total_mb')} MiB",
-                    flush=True,
-                )
                 try:
-                    yield
-                finally:
-                    app.state.asr_engine = None
-                    app.state.llm_client = None
-                    app.state.server_info = replace(info, available_translators=["google"])
+                    use_gpu = flags["device"] == "cuda"
+                    free_gib = await asyncio.to_thread(get_free_vram_gib) if use_gpu else 0.0
+                    if gpu_layers_override is not None and gpu_layers_override >= 0:
+                        gpu_layers = gpu_layers_override
+                    else:
+                        gpu_layers = compute_safe_gpu_layers(model_path, free_gib, gpu_available=use_gpu)
+                    print(
+                        f"[live-server] Free VRAM: {free_gib:.2f} GiB -> llama-server "
+                        f"({model_path.name}, backend={eff_llama_backend}, layers={gpu_layers}, "
+                        f"flash_attn={flags['flash_attn']}, ctx={eff_ctx})",
+                        flush=True,
+                    )
+                    chat_context = llama_server(
+                        CACHE_DIR / "live", model_path=model_path, gpu_layers=gpu_layers,
+                        ctx_size=eff_ctx, flash_attn=bool(flags["flash_attn"]), log_name="live_llama.log",
+                    )
+                    client = await asyncio.to_thread(chat_stack.enter_context, chat_context)
+                except Exception as exc:
+                    gpu_layers = 0
+                    print(f"[live-server] llama-server startup failed ({type(exc).__name__}). See live_llama.log.", flush=True)
+
+            app.state.llm_client = client
+            app.state.llm_health_check = getattr(client, "request", None) if model_path is not None else None
+            available = [default_translator, "google"] if client is not None else ["google"]
+            app.state.server_info = replace(info, gpu_layers=gpu_layers, available_translators=available)
+            ready = app.state.asr_status == "ready" and default_translator in available
+            if not ready and default_translator == "local" and client is None:
+                print(f"[live-server] {_LOCAL_TRANSLATOR_ERROR['message']}", flush=True)
+            print(
+                f"[live-server] {'Ready' if ready else 'Degraded'} | Dashboard: http://127.0.0.1:{port}",
+                flush=True,
+            )
+            yield
         finally:
+            app.state.asr_engine = None
+            app.state.asr_status = "starting"
+            app.state.llm_client = None
+            app.state.llm_health_check = None
+            app.state.server_info = replace(info, available_translators=["google"])
             app.state.job_manager.shutdown()
+            await asyncio.to_thread(chat_stack.close)
 
             def _locked_unload() -> None:
                 with app.state.gpu_thread_lock:
@@ -1077,7 +1199,9 @@ def main() -> int:
     parser.add_argument("--profile", default="auto", help="auto | lite | gtx-low | gtx-8gb | rtx-mid | rtx-high")
     parser.add_argument("--asr", choices=ASR_BACKENDS, default=None)
     parser.add_argument("--llm", default=None)
-    parser.add_argument("--translator", choices=("auto", *VALID_TRANSLATOR_BACKENDS), default="auto")
+    parser.add_argument("--translator", choices=("auto", *VALID_TRANSLATOR_BACKENDS, "external"), default="auto")
+    parser.add_argument("--allow-online-translation", action="store_true",
+                        help="Allow auto mode to use Google Translate when local translation assets are missing.")
     parser.add_argument("--llm-url", help="HTTP(S) base URL for an OpenAI-compatible translation API.")
     parser.add_argument("--llm-model", help="Model name for the OpenAI-compatible API.")
     parser.add_argument("--llm-api-key", help="Optional bearer key (defaults to SUBLOOM_LLM_API_KEY).")
@@ -1101,6 +1225,7 @@ def main() -> int:
         llm_url=args.llm_url,
         llm_model=args.llm_model,
         llm_api_key=args.llm_api_key,
+        allow_online_translation=args.allow_online_translation,
     )
     server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
     if hasattr(signal, "SIGBREAK"):

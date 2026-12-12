@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -24,6 +26,63 @@ ALLOWED_OFFLINE_EXTENSIONS: tuple[str, ...] = VIDEO_EXTENSIONS + SUBTITLE_EXTENS
 _ILLEGAL_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _MAX_LOG_LINES = 80
 _MAX_HISTORY = 30
+_ACTIVE_STATUSES = ("queued", "running")
+
+
+class _WindowsProcessJob:
+    def __init__(self, proc: subprocess.Popen[str]) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        self.kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        self.kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        self.kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+        self.kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        self.kernel.TerminateJobObject.restype = wintypes.BOOL
+        self.kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+        self.handle = self.kernel.CreateJobObjectW(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(proc._handle)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def terminate(self) -> bool:
+        return bool(self.kernel.TerminateJobObject(self.handle, 1))
+
+    def close(self) -> None:
+        self.kernel.CloseHandle(self.handle)
+
+
+def _terminate_process_tree(proc: subprocess.Popen[str], win_job: _WindowsProcessJob | None) -> None:
+    if os.name == "nt":
+        if win_job is not None and win_job.terminate():
+            return
+        # taskkill needs the parent PID to find its descendants, so run it first.
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
+            )
+            if result.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 def sanitize_upload_filename(raw_name: str) -> str:
@@ -214,14 +273,19 @@ class OfflineJobManager:
         with self._lock:
             self._jobs[job.id] = job
             self._order.appendleft(job.id)
-            while len(self._order) > _MAX_HISTORY:
-                old_id = self._order.pop()
-                old = self._jobs.get(old_id)
-                if old and old.status not in ("queued", "running"):
-                    self._jobs.pop(old_id, None)
-        self._ensure_worker()
-        self._queue.put(job.id)
+            self._trim_history()
+            self._ensure_worker()
+            self._queue.put(job.id)
         return job
+
+    def _trim_history(self) -> None:
+        excess = len(self._order) - _MAX_HISTORY
+        if excess <= 0:
+            return
+        removable = [jid for jid in reversed(self._order) if self._jobs[jid].status not in _ACTIVE_STATUSES]
+        for jid in removable[:excess]:
+            self._order.remove(jid)
+            del self._jobs[jid]
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -233,10 +297,9 @@ class OfflineJobManager:
 
     def active_count(self) -> int:
         with self._lock:
-            return sum(1 for j in self._jobs.values() if j.status in ("queued", "running"))
+            return sum(1 for j in self._jobs.values() if j.status in _ACTIVE_STATUSES)
 
     def cancel_job(self, job_id: str) -> OfflineJob | None:
-        proc_to_stop: subprocess.Popen[str] | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
@@ -245,17 +308,11 @@ class OfflineJobManager:
                 job.status = "cancelled"
                 job.stage = "Cancelled"
                 job.finished_at = time.time()
+                self._trim_history()
                 return job
-            if job.status == "running" and self._active_job_id == job_id:
+            if job.status == "running" and self._active_job_id == job_id and not self._active_cancel.is_set():
                 self._active_cancel.set()
                 job.stage = "Cancelling…"
-                proc_to_stop = self._active_proc
-
-        if proc_to_stop is not None:
-            try:
-                proc_to_stop.terminate()
-            except Exception:
-                pass
         return job
 
     def resolve_download(self, job_id: str, kind: str) -> tuple[Path, str] | None:
@@ -282,23 +339,12 @@ class OfflineJobManager:
         return file_path, file_path.name
 
     def shutdown(self) -> None:
-        self._stop_event.set()
-        proc_to_stop: subprocess.Popen[str] | None = None
         with self._lock:
+            self._stop_event.set()
             self._active_cancel.set()
-            proc_to_stop = self._active_proc
-        if proc_to_stop is not None:
-            try:
-                proc_to_stop.terminate()
-                proc_to_stop.wait(timeout=3)
-            except Exception:
-                try:
-                    proc_to_stop.kill()
-                except Exception:
-                    pass
         if self._worker is not None and self._worker.is_alive():
             self._queue.put(None)
-            self._worker.join(timeout=3)
+            self._worker.join(timeout=9)
 
     def _run_default_subprocess(
         self,
@@ -306,13 +352,18 @@ class OfflineJobManager:
         on_log: Callable[[str], None],
         cancel_event: threading.Event,
     ) -> dict[str, Any]:
-        cmd = [
-            sys.executable,
-            "-X",
-            "utf8",
-            "-u",
-            "-m",
-            "Engine.pipeline",
+        is_windows = os.name == "nt"
+        cmd = [sys.executable, "-X", "utf8", "-u"]
+        if is_windows:
+            # Keep Python from spawning children until its process has joined the job object.
+            bootstrap = (
+                "import runpy,sys; sys.stdin.buffer.read(1) or sys.exit(1); "
+                "runpy.run_module('Engine.pipeline', run_name='__main__', alter_sys=True)"
+            )
+            cmd.extend(["-c", bootstrap])
+        else:
+            cmd.extend(["-m", "Engine.pipeline"])
+        cmd.extend([
             "--input",
             str(job.input_path),
             "--run",
@@ -323,7 +374,7 @@ class OfflineJobManager:
             job.source_lang,
             "--target-lang",
             job.target_lang,
-        ]
+        ])
         if job.fast and not job.is_subtitle:
             cmd.append("--no-demucs")
         if job.bilingual:
@@ -337,26 +388,84 @@ class OfflineJobManager:
         proc = subprocess.Popen(
             cmd,
             cwd=str(ROOT),
+            stdin=subprocess.PIPE if is_windows else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=not is_windows,
         )
+        win_job = None
+        if is_windows:
+            try:
+                win_job = _WindowsProcessJob(proc)
+            except OSError:
+                on_log("[web] Windows Job Object unavailable. Cancellation will use taskkill.")
         with self._lock:
-            self._active_proc = proc
+            cancelled_at_spawn = cancel_event.is_set()
+            if not cancelled_at_spawn:
+                self._active_proc = proc
+        if cancelled_at_spawn:
+            try:
+                _terminate_process_tree(proc, win_job)
+                proc.wait(timeout=5)
+            finally:
+                if win_job is not None:
+                    win_job.close()
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                assert proc.stdout is not None
+                proc.stdout.close()
+            return {"cancelled": True}
+
+        output_done = threading.Event()
+        reader_errors: list[Exception] = []
+
+        def _read_output() -> None:
+            try:
+                assert proc.stdout is not None
+                with proc.stdout:
+                    for raw_line in proc.stdout:
+                        if cancel_event.is_set():
+                            break
+                        line = raw_line.rstrip("\r\n")
+                        if line:
+                            on_log(line)
+            except Exception as exc:
+                reader_errors.append(exc)
+            finally:
+                output_done.set()
+
         try:
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                if line:
-                    on_log(line)
-                if cancel_event.is_set():
-                    proc.terminate()
+            if proc.stdin is not None:
+                with proc.stdin:
+                    proc.stdin.write("1")
+            # A helper owns the pipe so a silent child cannot block cancellation.
+            threading.Thread(target=_read_output, name="subloom-offline-output", daemon=True).start()
+            while not cancel_event.is_set():
+                if not output_done.wait(timeout=0.1):
+                    continue
+                if reader_errors:
+                    _terminate_process_tree(proc, win_job)
+                    proc.wait(timeout=5)
+                    raise reader_errors[0]
+                try:
+                    rc = proc.wait(timeout=0.1)
                     break
-            rc = proc.wait(timeout=10) if cancel_event.is_set() else proc.wait()
+                except subprocess.TimeoutExpired:
+                    continue
+            if cancel_event.is_set():
+                with self._lock:
+                    active_proc = self._active_proc
+                assert active_proc is proc
+                _terminate_process_tree(active_proc, win_job)
+                active_proc.wait(timeout=5)
+                return {"cancelled": True}
         finally:
+            if win_job is not None:
+                win_job.close()
             with self._lock:
                 self._active_proc = None
 
@@ -388,6 +497,9 @@ class OfflineJobManager:
                 break
 
             with self._lock:
+                if self._stop_event.is_set():
+                    self._queue.task_done()
+                    break
                 job = self._jobs.get(job_id)
                 if job is None or job.status == "cancelled":
                     self._queue.task_done()
@@ -401,8 +513,9 @@ class OfflineJobManager:
 
             def _append_log(line: str) -> None:
                 with self._lock:
-                    job.logs.append(line)
-                    job.stage = _detect_stage_from_line(line, job.stage)
+                    if not cancel_event.is_set():
+                        job.logs.append(line)
+                        job.stage = _detect_stage_from_line(line, job.stage)
 
             try:
                 runner = self._runner or self._run_default_subprocess
@@ -433,4 +546,5 @@ class OfflineJobManager:
                 with self._lock:
                     self._active_job_id = None
                     self._active_proc = None
+                    self._trim_history()
                 self._queue.task_done()

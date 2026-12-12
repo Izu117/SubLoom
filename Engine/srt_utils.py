@@ -65,9 +65,8 @@ _HAS_SPEECH_CHAR_RE = re.compile(
 )
 _SINGLE_CHAR_RUN_RE = re.compile(r"([\u3041-\u3096\u30A1-\u30FAー])\1{4,}")
 _TWO_CHAR_RUN_RE = re.compile(r"([\u3041-\u3096\u30A1-\u30FA]{2})\1{4,}")
-_SRT_TIME_RE = re.compile(
-    r"^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
-)
+_SRT_TIMESTAMP = r"\d{1,2}:\d{2}:\d{2}[,.]\d{3}"
+_SRT_TIME_RE = re.compile(rf"^\s*({_SRT_TIMESTAMP})\s*-->\s*({_SRT_TIMESTAMP})")
 
 
 @dataclass
@@ -92,10 +91,9 @@ def format_timestamp(seconds: float) -> str:
 
 def parse_timestamp(ts: str) -> float:
     """Parse HH:MM:SS,mmm (or .mmm) into seconds."""
-    match = re.match(r"^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*$", ts)
-    if not match:
+    if not re.fullmatch(rf"\s*{_SRT_TIMESTAMP}\s*", ts):
         raise ValueError(f"Invalid SRT timestamp: {ts!r}")
-    h, m, s, ms = (int(part) for part in match.groups())
+    h, m, s, ms = (int(part) for part in re.split(r"[:,.]", ts.strip()))
     return h * 3600.0 + m * 60.0 + s + ms / 1000.0
 
 
@@ -112,9 +110,7 @@ def read_srt(path: Path) -> list[Cue]:
         match = _SRT_TIME_RE.match(lines[time_line_idx])
         if not match:
             continue
-        h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(g) for g in match.groups())
-        start = h1 * 3600.0 + m1 * 60.0 + s1 + ms1 / 1000.0
-        end = h2 * 3600.0 + m2 * 60.0 + s2 + ms2 / 1000.0
+        start, end = (parse_timestamp(ts) for ts in match.groups())
         text = strip_invisible_unicode("\n".join(lines[time_line_idx + 1 :])).strip()
         if not text:
             continue

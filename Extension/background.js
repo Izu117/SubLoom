@@ -33,7 +33,7 @@ let stateLoaded = false;
 let stateLoadPromise = null;
 let lifecycleChain = Promise.resolve();
 let historyWriteChain = Promise.resolve();
-const ccFrames = new Set();
+const mediaFrames = new Map();
 let liveHistory = SubLoomSrtExport.createEmptyHistory();
 
 const activeState = {
@@ -65,7 +65,7 @@ async function persistState() {
       lastLatencyMs: activeState.lastLatencyMs,
       lastStatus: activeState.lastStatus,
       lastError: activeState.lastError,
-      ccFrames: Array.from(ccFrames)
+      mediaFrames: Array.from(mediaFrames)
     }
   }).catch(() => {});
 }
@@ -111,10 +111,10 @@ async function loadStateFromSession() {
         activeState.lastLatencyMs = saved.lastLatencyMs ?? null;
         activeState.lastStatus = saved.lastStatus || "idle";
         activeState.lastError = saved.lastError || null;
-        ccFrames.clear();
-        if (Array.isArray(saved.ccFrames)) {
-          for (const fid of saved.ccFrames) {
-            ccFrames.add(fid);
+        mediaFrames.clear();
+        if (Array.isArray(saved.mediaFrames)) {
+          for (const [frameId, report] of saved.mediaFrames) {
+            mediaFrames.set(frameId, report);
           }
         }
       }
@@ -124,7 +124,11 @@ async function loadStateFromSession() {
     try {
       const hData = await chrome.storage.local.get(HISTORY_KEY);
       if (hData && hData[HISTORY_KEY]) {
-        liveHistory = SubLoomSrtExport.normalizeHistory(hData[HISTORY_KEY]);
+        const saved = hData[HISTORY_KEY];
+        liveHistory = SubLoomSrtExport.normalizeHistory(saved);
+        if (Object.hasOwn(saved, "tabUrl")) {
+          await persistHistory();
+        }
       }
     } catch (_) {}
   }
@@ -148,7 +152,7 @@ async function ensureStateLoaded() {
       activeState.running = false;
       activeState.tabId = null;
       activeState.lastStatus = "idle";
-      ccFrames.clear();
+      mediaFrames.clear();
       await persistState();
       await notifyContentTab(staleTabId, { type: "LIVE_CONTROL_OVERLAY", visible: false });
     }
@@ -173,44 +177,58 @@ async function closeOffscreenDocument() {
   await chrome.offscreen.closeDocument().catch(() => {});
 }
 
-async function notifyContentTab(tabId, message) {
+async function notifyContentTab(tabId, message, frameId) {
   if (tabId == null) {
     return;
   }
   try {
-    await chrome.tabs.sendMessage(tabId, message);
+    const options = frameId == null ? undefined : { frameId };
+    await chrome.tabs.sendMessage(tabId, message, options);
   } catch (_) {
     // Tab may have closed or be a restricted page
   }
+}
+
+function getMediaOwner() {
+  if (mediaFrames.has(0)) {
+    return 0;
+  }
+  let owner = null;
+  let largest = 0;
+  for (const [frameId, report] of mediaFrames) {
+    if (report.area > largest) {
+      owner = frameId;
+      largest = report.area;
+    }
+  }
+  return owner;
 }
 
 async function stopLiveCapture(reason = "idle") {
   const prevTabId = activeState.tabId;
   activeState.running = false;
   activeState.tabId = null;
-  activeState.sessionId += 1;
   activeState.lastStatus = reason;
-  ccFrames.clear();
+  mediaFrames.clear();
   if (reason !== "error" && reason !== "ws_closed") {
     activeState.lastError = null;
   }
   await persistState();
 
   try {
-    await chrome.runtime.sendMessage({ type: "OFFSCREEN_SET_ASR_PAUSED", paused: false });
-  } catch (_) {}
-  try {
     await chrome.runtime.sendMessage({ type: "OFFSCREEN_STOP" });
   } catch (_) {}
+  activeState.sessionId += 1;
+  await persistState();
   await closeOffscreenDocument();
   await notifyContentTab(prevTabId, { type: "LIVE_CONTROL_OVERLAY", visible: false });
 }
 
-async function startLiveCapture(tabId, settings, tabMeta) {
+async function startLiveCapture(tabId, settings, tabTitle) {
   if (activeState.running || (await hasOffscreenDocument())) {
     await stopLiveCapture("restarting");
   }
-  ccFrames.clear();
+  mediaFrames.clear();
   const merged = { ...DEFAULT_SETTINGS, ...(settings || {}) };
   const newSessionId = activeState.sessionId + 1;
   activeState.sessionId = newSessionId;
@@ -263,11 +281,10 @@ async function startLiveCapture(tabId, settings, tabMeta) {
   activeState.tabId = tabId;
   activeState.lastStatus = "listening";
   activeState.lastError = null;
-  ccFrames.clear();
+  mediaFrames.clear();
   liveHistory = SubLoomSrtExport.createEmptyHistory({
     sessionStartedAt: Date.now(),
-    tabTitle: (tabMeta && tabMeta.title) || "",
-    tabUrl: (tabMeta && tabMeta.url) || "",
+    tabTitle,
     sourceLang: merged.source_lang || "auto",
     targetLang: merged.target_lang || "en"
   });
@@ -297,7 +314,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   serializeLifecycle(async () => {
     await ensureStateLoaded();
     if (activeState.running && tabId === activeState.tabId) {
-      ccFrames.clear();
+      mediaFrames.clear();
       await persistState();
       await chrome.runtime.sendMessage({
         type: "OFFSCREEN_SET_ASR_PAUSED",
@@ -370,10 +387,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "START_LIVE") {
     serializeLifecycle(async () => {
       await ensureStateLoaded();
-      await startLiveCapture(msg.tabId, msg.settings, {
-        title: msg.tabTitle || "",
-        url: msg.tabUrl || ""
-      });
+      await startLiveCapture(msg.tabId, msg.settings, msg.tabTitle || "");
     })
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
@@ -422,7 +436,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "VIDEO_EVENT") {
     ensureStateLoaded()
       .then(async () => {
-        if (activeState.running && sender.tab && sender.tab.id === activeState.tabId) {
+        if (activeState.running && sender.tab?.id === activeState.tabId && getMediaOwner() === (sender.frameId ?? 0)) {
           if (msg.event === "seeked") {
             chrome.runtime.sendMessage({ type: "OFFSCREEN_RESET" }).catch(() => {});
             await notifyContentTab(activeState.tabId, { type: "LIVE_CLEAR_SUBTITLE" });
@@ -441,20 +455,33 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .then(async () => {
         if (activeState.running && sender.tab && sender.tab.id === activeState.tabId) {
           const frameId = sender.frameId ?? 0;
-          const wasPaused = ccFrames.size > 0;
-          if (msg.active) {
-            ccFrames.add(frameId);
+          const previousOwner = getMediaOwner();
+          const wasPaused = Boolean(mediaFrames.get(previousOwner)?.active);
+          const area = Number(msg.area);
+          if (Number.isFinite(area) && area > 0) {
+            mediaFrames.set(frameId, { area, active: Boolean(msg.active) });
           } else {
-            ccFrames.delete(frameId);
+            mediaFrames.delete(frameId);
           }
-          const isPaused = ccFrames.size > 0;
-          await persistState();
+          const owner = getMediaOwner();
+          const isPaused = Boolean(mediaFrames.get(owner)?.active);
           if (wasPaused !== isPaused) {
-            await chrome.runtime.sendMessage({
+            chrome.runtime.sendMessage({
               type: "OFFSCREEN_SET_ASR_PAUSED",
               paused: isPaused
             }).catch(() => {});
           }
+          if (previousOwner !== owner) {
+            const notifications = [];
+            if (previousOwner != null) {
+              notifications.push(notifyContentTab(activeState.tabId, { type: "CC_OWNER", owned: false }, previousOwner));
+            }
+            if (owner != null) {
+              notifications.push(notifyContentTab(activeState.tabId, { type: "CC_OWNER", owned: true }, owner));
+            }
+            await Promise.all(notifications);
+          }
+          await persistState();
         }
       })
       .catch(() => {})
@@ -465,7 +492,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "CC_CAPTION") {
     ensureStateLoaded()
       .then(() => {
-        if (activeState.running && sender.tab && sender.tab.id === activeState.tabId) {
+        const frameId = sender.frameId ?? 0;
+        if (activeState.running && sender.tab?.id === activeState.tabId &&
+            getMediaOwner() === frameId && mediaFrames.get(frameId)?.active) {
           chrome.runtime.sendMessage({
             type: "OFFSCREEN_SEND_CC",
             text: msg.text || "",
@@ -505,8 +534,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         }
         const payload = msg.payload || {};
         activeState.lastLatencyMs = payload.total_ms ?? null;
-        activeState.lastStatus = "listening";
-        activeState.lastError = null;
+        if (activeState.running) {
+          activeState.lastStatus = "listening";
+          activeState.lastError = null;
+        }
         liveHistory = SubLoomSrtExport.appendHistoryEntry(liveHistory, payload, Date.now());
         await Promise.all([persistState(), persistHistory()]);
         if (activeState.running && activeState.tabId != null) {

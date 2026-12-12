@@ -24,7 +24,7 @@ REM Forward explicit CLI arguments directly to setup.ps1 (e.g. Install.bat -Lite
 if not "%~1"=="" goto :explicit
 
 echo ==========================================================
-echo   SubLoom v1.3.0 Installer (Windows 10 / 11 x64)
+echo   SubLoom v1.3.1 Installer (Windows 10 / 11 x64)
 echo   Live AI Subtitles (JA / KO / ZH / EN -^> 11 Languages)
 echo   Auto-detects NVIDIA GPUs and no-GPU laptops
 echo ==========================================================

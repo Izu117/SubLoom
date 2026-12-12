@@ -5,6 +5,16 @@ let workletNode = null;
 let ws = null;
 let activeSessionId = 0;
 let flushTimer = null;
+let pendingFlushes = 0;
+let stopDrain = null;
+let stoppingCapture = null;
+let finishWorkletFlush = null;
+const WORKLET_FLUSH_TIMEOUT_MS = 500;
+const SERVER_FLUSH_TIMEOUT_MS = 5000;
+const SERVER_FLUSH_GRACE_MS = 1000;
+const DRAIN_TIMEOUT_WARNING = "Timed out waiting for final subtitles.";
+const DRAIN_CLOSED_WARNING = "Connection closed before final subtitles were confirmed.";
+const subtitleRelays = new Set();
 let currentConfig = {
   source_lang: "auto",
   target_lang: "en",
@@ -24,7 +34,87 @@ function relay(message) {
   return chrome.runtime.sendMessage({ ...message, sessionId: activeSessionId }).catch(() => {});
 }
 
+function sendFlush() {
+  if (ws?.readyState === WebSocket.OPEN) {
+    sendControl({ type: "flush" });
+    pendingFlushes += 1;
+  }
+}
+
+function stopCapture() {
+  if (!stoppingCapture) {
+    stoppingCapture = drainCapture().finally(() => { stoppingCapture = null; });
+  }
+  return stoppingCapture;
+}
+
+function flushWorkletForStop() {
+  if (!workletNode) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const deadline = setTimeout(() => finish(false), WORKLET_FLUSH_TIMEOUT_MS);
+    function finish(acknowledged) {
+      clearTimeout(deadline);
+      finishWorkletFlush = null;
+      resolve(acknowledged);
+    }
+    finishWorkletFlush = finish;
+    try {
+      workletNode.port.postMessage({ type: "flush", stop: true });
+    } catch (_) {
+      finish(false);
+    }
+  });
+}
+
+async function drainCapture() {
+  let warning = null;
+  const drain = { finish: null, warning: null };
+  stopDrain = drain;
+  try {
+    if (ws?.readyState === WebSocket.OPEN) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+      const workletFlushed = await flushWorkletForStop();
+      if (ws?.readyState === WebSocket.OPEN) {
+        warning = await new Promise((resolve) => {
+          // A previously sent pause flush can still be ahead of Stop on the server.
+          const timeout = (pendingFlushes + 1) * SERVER_FLUSH_TIMEOUT_MS + SERVER_FLUSH_GRACE_MS;
+          const deadline = setTimeout(() => finish(DRAIN_TIMEOUT_WARNING), timeout);
+          function finish(warning = drain.warning) {
+            if (drain.finish === finish) {
+              clearTimeout(deadline);
+              drain.finish = null;
+              resolve(warning);
+            }
+          }
+          drain.finish = finish;
+          try {
+            sendFlush();
+          } catch (_) {
+            finish(DRAIN_CLOSED_WARNING);
+          }
+        });
+      } else {
+        warning = DRAIN_CLOSED_WARNING;
+      }
+      warning ||= workletFlushed ? null : "Timed out waiting for the final audio frame.";
+    }
+  } finally {
+    stopDrain = null;
+    await cleanupCapture();
+  }
+  if (warning) {
+    await relay({ type: "OFFSCREEN_ERROR", message: warning });
+  }
+  return warning ? { ok: true, warning } : { ok: true };
+}
+
 async function cleanupCapture() {
+  stopDrain?.finish?.(DRAIN_CLOSED_WARNING);
+  finishWorkletFlush?.(false);
+  pendingFlushes = 0;
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -86,7 +176,7 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
   for (const track of mediaStream.getAudioTracks()) {
     track.addEventListener("ended", () => {
       if (activeSessionId === sessionAtStart && mediaStream) {
-        cleanupCapture().finally(() => {
+        stopCapture().finally(() => {
           chrome.runtime.sendMessage({
             type: "OFFSCREEN_WS_CLOSED",
             sessionId: sessionAtStart
@@ -143,6 +233,23 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
       }
       try {
         const data = JSON.parse(event.data);
+        const flushAck = (data.type === "status" && data.state === "flushed") ||
+          (data.type === "error" && data.code === "flush_timeout");
+        if (flushAck) {
+          pendingFlushes = Math.max(0, pendingFlushes - 1);
+          if (stoppingCapture) {
+            if (stopDrain) {
+              if (data.code === "flush_timeout") {
+                stopDrain.warning = data.message || DRAIN_TIMEOUT_WARNING;
+              }
+              if (stopDrain.finish && pendingFlushes === 0) {
+                const { finish } = stopDrain;
+                Promise.all(subtitleRelays).then(() => finish());
+              }
+            }
+            return;
+          }
+        }
         if (data.type === "ready") {
           sendControl({
             type: "config",
@@ -154,7 +261,9 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
             drafts: currentConfig.drafts !== false
           });
         } else if (data.type === "subtitle") {
-          relay({ type: "OFFSCREEN_SUBTITLE", payload: data });
+          const delivery = relay({ type: "OFFSCREEN_SUBTITLE", payload: data });
+          subtitleRelays.add(delivery);
+          delivery.finally(() => subtitleRelays.delete(delivery));
         } else if (data.type === "subtitle_draft") {
           relay({ type: "OFFSCREEN_DRAFT", payload: data });
         } else if (data.type === "status") {
@@ -169,7 +278,7 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
           }
         } else if (data.type === "error") {
           const errMsg = data.message || "Server error";
-          if (data.code === "translator_unavailable") {
+          if (data.code === "translator_unavailable" || data.code === "local_translator_unavailable") {
             failStartup(errMsg);
             const stopping = cleanupCapture();
             chrome.runtime.sendMessage({ type: "LIVE_ERROR", error: errMsg }).catch(() => {});
@@ -201,7 +310,10 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
       clearTimeout(startupTimer);
       if (ws === socket) {
         ws = null;
-        if (handshakeSucceeded) {
+        if (stopDrain?.finish) {
+          const { finish } = stopDrain;
+          Promise.all(subtitleRelays).then(() => finish(DRAIN_CLOSED_WARNING));
+        } else if (handshakeSucceeded && !stoppingCapture) {
           relay({ type: "OFFSCREEN_WS_CLOSED" });
         }
       }
@@ -213,7 +325,10 @@ async function startCapture({ sessionId, streamId, wsUrl, config }) {
   });
 
   workletNode.port.onmessage = (event) => {
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 524288) {
+    if (event.data?.type === "flushed" && event.data.stopped) {
+      finishWorkletFlush?.(true);
+    } else if (event.data instanceof ArrayBuffer && ws?.readyState === WebSocket.OPEN &&
+        (stoppingCapture ? finishWorkletFlush : ws.bufferedAmount < 524288)) {
       ws.send(event.data);
     }
   };
@@ -233,10 +348,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.type === "OFFSCREEN_STOP") {
-    cleanupCapture()
-      .then(() => sendResponse({ ok: true }))
-      .catch(() => sendResponse({ ok: true }));
+    stopCapture()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
+  }
+  if (stoppingCapture) {
+    return false;
   }
   if (msg.type === "OFFSCREEN_UPDATE_CONFIG") {
     currentConfig = { ...currentConfig, ...(msg.config || {}) };
@@ -276,7 +394,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     flushTimer = setTimeout(() => {
       flushTimer = null;
       if (ws === targetWs && activeSessionId === sid) {
-        sendControl({ type: "flush" });
+        sendFlush();
       }
     }, 25);
     sendResponse({ ok: true });

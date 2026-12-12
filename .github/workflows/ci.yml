@@ -30,7 +30,7 @@ jobs:
 
       - name: Run Python unit tests
         shell: pwsh
-        run: python -X utf8 -m pytest tests/ -v
+        run: python -X utf8 -m pytest tests/ -v -p no:cacheprovider --basetemp="$env:RUNNER_TEMP/subloom-pytest"
 
       - name: Run Extension JS unit tests
         shell: pwsh
@@ -48,13 +48,13 @@ jobs:
           node --check Extension/content.js
           node --check Extension/popup.js
           node --check Engine/web/app.js
-          python -X utf8 -c "import json, pathlib; m = json.loads(pathlib.Path('Extension/manifest.json').read_text(encoding='utf-8')); assert m['manifest_version'] == 3; missing = [p for p in m['icons'].values() if not (pathlib.Path('Extension') / p).is_file()]; assert not missing, f'Missing icons: {missing}'"
+          python -X utf8 -c "import json, pathlib; from Engine import __version__; m = json.loads(pathlib.Path('Extension/manifest.json').read_text(encoding='utf-8')); assert m['manifest_version'] == 3; assert m['version'] == __version__, 'Extension and Engine versions differ'; missing = [p for p in m['icons'].values() if not (pathlib.Path('Extension') / p).is_file()]; assert not missing, f'Missing icons: {missing}'"
 
       - name: Validate PowerShell scripts AST
         shell: pwsh
         run: |
           $failed = $false
-          Get-ChildItem -Filter *.ps1 | ForEach-Object {
+          Get-ChildItem -Path '.', 'scripts', 'tray' -Filter *.ps1 -File | ForEach-Object {
               $tokens = $null; $errs = $null
               [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errs) | Out-Null
               Write-Host "$($_.Name): $($errs.Count) parse errors"

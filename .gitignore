@@ -5,6 +5,7 @@ Engine/python/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+pytest-cache-files-*/
 
 # Downloaded binaries & AI models (fetched automatically via setup.ps1)
 Engine/bin/

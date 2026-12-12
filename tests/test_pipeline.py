@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 import re
+from subprocess import run as run_process
+import sys
 from typing import Any
 
 import pytest
@@ -39,6 +43,12 @@ from Engine.translate import (
     load_translation_rules,
     translate_segments,
 )
+
+
+def test_srt_reader_accepts_both_timestamp_separators_and_position_suffix(tmp_path: Path) -> None:
+    path = tmp_path / "mixed.srt"
+    path.write_text("1\n 1:02:03.450 --> 01:02:04,125 X1:0 X2:10\nCaption\n", encoding="utf-8-sig")
+    assert read_srt(path) == [Cue(1, 3723.45, 3724.125, "Caption")]
 
 
 def test_srt_vtt_ass_parsing_whitespace_and_vector_drawings(tmp_path: Path) -> None:
@@ -190,7 +200,8 @@ def test_pipeline_alignment_mismatch_raises_before_mux(monkeypatch: pytest.Monke
 
     video_in = tmp_path / "demo.mp4"
     video_in.write_bytes(b"fake-mp4")
-    cache_run = tmp_path / "Cache" / "align_test"
+    provenance = pipe._input_provenance(video_in, "video")
+    cache_run = tmp_path / "Cache" / f"align_test_video_{pipe._hash_payload(provenance)}"
     cache_run.mkdir(parents=True)
     write_srt(cache_run / "src.srt", [Cue(1, 0.0, 2.0, "こんにちは"), Cue(2, 2.0, 4.0, "さようなら")])
     (cache_run / "segments.json").write_text(
@@ -232,6 +243,7 @@ def test_pipeline_alignment_mismatch_raises_before_mux(monkeypatch: pytest.Monke
         duration=None,
         no_demucs=True,
         from_stage="translate",
+        force_stage=True,  # This fixture supplies synthetic ASR artifacts without a stage manifest.
         glossary=None,
         pronouns=None,
         batch_size=8,
@@ -244,6 +256,161 @@ def test_pipeline_alignment_mismatch_raises_before_mux(monkeypatch: pytest.Monke
     with pytest.raises(RuntimeError, match="1-to-1 subtitle alignment mismatch"):
         pipe.run_pipeline(ns)
     assert mux_called is False
+
+
+@pytest.fixture
+def stub_pipeline(monkeypatch, tmp_path):
+    import Engine.pipeline as pipe
+
+    calls = []
+
+    def run(cmd, *, check):
+        assert check
+
+        def artifact(flag):
+            return Path(cmd[cmd.index(flag) + 1])
+
+        calls.append(cmd[2])
+        if cmd[2] == "Engine.audio":
+            artifact("--out-wav").write_bytes(artifact("--input").read_bytes())
+        else:
+            cue = Cue(1, 0.0, 2.0, artifact("--vocal-wav").read_text(encoding="utf-8"))
+            write_srt(artifact("--src-srt-out"), [cue])
+            artifact("--segments-out").write_text(
+                json.dumps([{"id": 1, "start": 0.0, "end": 2.0, "src": cue.text}]), encoding="utf-8"
+            )
+
+    def translate(segments_path, out_srt, audit_out, **kwargs):
+        calls.append("translate")
+        segments = json.loads(segments_path.read_text(encoding="utf-8"))
+        write_srt(out_srt, [Cue(s["id"], s["start"], s["end"], s["src"].upper()) for s in segments])
+
+    monkeypatch.setattr(pipe, "CACHE_DIR", tmp_path / "Cache")
+    monkeypatch.setattr(pipe, "OUTPUT_DIR", tmp_path / "Output")
+    monkeypatch.setattr(pipe, "configure_env", lambda: None)
+    monkeypatch.setattr(pipe.subprocess, "run", run)
+    monkeypatch.setattr(pipe, "run_translate_stage", translate)
+    return pipe, calls
+
+
+def test_cache_isolated_between_video_and_subtitle_same_stem(stub_pipeline, tmp_path) -> None:
+    pipe, calls = stub_pipeline
+    video = tmp_path / "Folder-A" / "ep01.mp4"
+    subtitle = tmp_path / "Folder-B" / "ep01.srt"
+    video.parent.mkdir()
+    subtitle.parent.mkdir()
+    video.write_bytes(b"video dialogue")
+    write_srt(subtitle, [Cue(1, 0.0, 2.0, "subtitle dialogue")])
+
+    for source in (video, subtitle, video):
+        assert pipe.run_pipeline(build_parser().parse_args([
+            "--input", str(source), "--profile", "gtx-low", "--no-demucs",
+        ])) == 0
+
+    caches = {meta.parent.name.split("_")[1]: meta for meta in pipe.CACHE_DIR.glob("*/input_meta.json")}
+    assert set(caches) == {"video", "subtitle"}
+    assert len(list(pipe.CACHE_DIR.iterdir())) == 2
+    for kind, source, content in (
+        ("video", video, "video dialogue"), ("subtitle", subtitle, "subtitle dialogue"),
+    ):
+        assert json.loads(caches[kind].read_text(encoding="utf-8")) == pipe._input_provenance(source, kind)
+        assert read_srt(caches[kind].with_name("src.srt"))[0].text == content
+        outputs = list(pipe.OUTPUT_DIR.glob(f"ep01_{kind}_*/ep01.en.srt"))
+        assert len(outputs) == 1 and read_srt(outputs[0])[0].text == content.upper()
+    assert calls == ["Engine.audio", "Engine.asr", "translate", "translate", "translate"]
+
+
+@pytest.mark.parametrize(
+    ("same_input", "locked_dir"), [(True, "cache"), (False, "output run")],
+    ids=["same-input-cache", "different-input-same-run"],
+)
+def test_concurrent_pipeline_run_fails_cleanly(stub_pipeline, monkeypatch, tmp_path, same_input, locked_dir) -> None:
+    pipe, _ = stub_pipeline
+    first = tmp_path / "first.srt"
+    second = first if same_input else tmp_path / "second.srt"
+    write_srt(first, [Cue(1, 0.0, 2.0, "first dialogue")])
+    if not same_input:
+        write_srt(second, [Cue(1, 0.0, 2.0, "second dialogue")])
+    translate = pipe.run_translate_stage
+    entry = (
+        "import sys; from pathlib import Path; from Engine import pipeline; "
+        "pipeline.CACHE_DIR = Path(sys.argv.pop(1)); pipeline.OUTPUT_DIR = Path(sys.argv.pop(1)); "
+        "pipeline.configure_env = lambda: None; raise SystemExit(pipeline.main())"
+    )
+    common = ["--run", "shared", "--profile", "gtx-low"]
+
+    def translate_while_contended(*args, **kwargs):
+        contender = run_process(
+            [sys.executable, "-c", entry, str(pipe.CACHE_DIR), str(pipe.OUTPUT_DIR),
+             "--input", str(second), *common],
+            capture_output=True, text=True, timeout=30, cwd=Path(pipe.__file__).resolve().parents[1],
+        )
+        assert contender.returncode == 1
+        assert f"Another pipeline is using the {locked_dir} directory" in contender.stderr
+        assert "Traceback" not in contender.stderr
+        assert {path.name for path in (pipe.OUTPUT_DIR / "shared").iterdir()} == {".pipeline.lock"}
+        return translate(*args, **kwargs)
+
+    monkeypatch.setattr(pipe, "run_translate_stage", translate_while_contended)
+    assert pipe.run_pipeline(build_parser().parse_args(["--input", str(first), *common])) == 0
+    output = pipe.OUTPUT_DIR / "shared"
+    assert read_srt(output / "first.en.srt")[0].text == "FIRST DIALOGUE"
+    assert not (output / "second.en.srt").exists()
+
+    monkeypatch.setattr(pipe, "run_translate_stage", translate)
+    assert pipe.run_pipeline(build_parser().parse_args(["--input", str(first), *common])) == 0
+
+
+def test_from_stage_checks_provenance_unless_forced(stub_pipeline, tmp_path) -> None:
+    pipe, calls = stub_pipeline
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"alpha")
+    base = ["--input", str(video), "--profile", "gtx-low", "--no-demucs"]
+    resume = [*base, "--from-stage", "translate"]
+    assert pipe.run_pipeline(build_parser().parse_args(base)) == 0
+    assert pipe.run_pipeline(build_parser().parse_args(resume)) == 0
+    assert pipe.run_pipeline(build_parser().parse_args([*base, "--from-stage", "mux"])) == 0
+
+    meta = next(pipe.CACHE_DIR.glob("*/input_meta.json"))
+    meta.write_text('{"input_kind": "subtitle"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="cache provenance is missing or mismatched"):
+        pipe.run_pipeline(build_parser().parse_args(resume))
+    assert pipe.run_pipeline(build_parser().parse_args([*resume, "--force-stage"])) == 0
+    assert json.loads(meta.read_text(encoding="utf-8")) == {"input_kind": "subtitle"}
+    assert calls == ["Engine.audio", "Engine.asr", "translate", "translate", "translate"]
+
+    assert pipe.run_pipeline(build_parser().parse_args(base)) == 0
+    assert calls[-3:] == ["Engine.audio", "Engine.asr", "translate"]
+    original = video.stat()
+    video.write_bytes(b"bravo")
+    os.utime(video, ns=(original.st_atime_ns, original.st_mtime_ns))
+    with pytest.raises(ValueError, match="cache provenance is missing or mismatched"):
+        pipe.run_pipeline(build_parser().parse_args(resume))
+    assert pipe.run_pipeline(build_parser().parse_args(base)) == 0
+    assert len(list(pipe.CACHE_DIR.glob("*/input_meta.json"))) == 2
+    assert calls[-3:] == ["Engine.audio", "Engine.asr", "translate"]
+
+    subtitle = tmp_path / "demo.srt"
+    write_srt(subtitle, [Cue(1, 0.0, 2.0, "subtitle")])
+    subtitle_args = ["--input", str(subtitle), "--profile", "gtx-low"]
+    with pytest.raises(ValueError, match="cache provenance is missing or mismatched"):
+        pipe.run_pipeline(build_parser().parse_args([*subtitle_args, "--from-stage", "translate"]))
+    assert pipe.run_pipeline(build_parser().parse_args(subtitle_args)) == 0
+    assert pipe.run_pipeline(build_parser().parse_args([*subtitle_args, "--from-stage", "translate"])) == 0
+
+
+def test_same_language_keeps_source_subtitle_distinct(stub_pipeline, tmp_path) -> None:
+    pipe, _ = stub_pipeline
+    subtitle = tmp_path / "demo.srt"
+    write_srt(subtitle, [Cue(1, 0.0, 2.0, "original")])
+    args = build_parser().parse_args([
+        "--input", str(subtitle), "--run", "same_lang", "--profile", "gtx-low",
+        "--source-lang", "en", "--target-lang", "en",
+    ])
+    assert pipe.run_pipeline(args) == 0
+    output = pipe.OUTPUT_DIR / "same_lang"
+    assert read_srt(output / "demo.src.srt")[0].text == "original"
+    assert read_srt(output / "demo.en.srt")[0].text == "ORIGINAL"
 
 
 def test_sanitize_name_preserves_unique_cjk_filenames() -> None:
@@ -444,7 +611,8 @@ def test_pipeline_mux_uses_iso639_2_for_global_target_lang(
 
     video_in = tmp_path / "demo.mp4"
     video_in.write_bytes(b"fake-mp4")
-    cache_run = tmp_path / "Cache" / "mux_es_test"
+    provenance = pipe._input_provenance(video_in, "video")
+    cache_run = tmp_path / "Cache" / f"mux_es_test_video_{pipe._hash_payload(provenance)}"
     cache_run.mkdir(parents=True)
     write_srt(cache_run / "src.srt", [Cue(1, 0.0, 2.0, "こんにちは")])
     (cache_run / "segments.json").write_text(
@@ -484,6 +652,7 @@ def test_pipeline_mux_uses_iso639_2_for_global_target_lang(
         duration=None,
         no_demucs=True,
         from_stage="translate",
+        force_stage=True,  # This fixture supplies synthetic ASR artifacts without a stage manifest.
         glossary=None,
         pronouns=None,
         batch_size=8,

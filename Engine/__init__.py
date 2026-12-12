@@ -1,1 +1,3 @@
-"""SubLoom: 100% local JA/KO/ZH/EN -> EN/VI subtitle engine with GTX & RTX hardware profiles."""
+"""Local-first subtitle engine for JA, KO, ZH, and EN audio with 11 target languages."""
+
+__version__ = "1.3.1"

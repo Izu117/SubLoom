@@ -11,6 +11,7 @@
   const $ = (id) => document.getElementById(id);
 
   const el = {
+    privacyBadge: $("privacyBadge"),
     profileChip: $("profileChip"),
     serverPill: $("serverPill"),
     serverPillText: $("serverPillText"),
@@ -63,6 +64,9 @@
 
   let selectedFile = null;
   let isUploading = false;
+  let quickTranslator = null;
+  let quickOnline = false;
+  let quickBusy = false;
   let openLogIds = new Set();
 
   function formatBytes(bytes) {
@@ -141,11 +145,38 @@
     setFeedback("");
   }
 
+  function setPrivacyBadge(text, style, translator = null, online = false) {
+    el.privacyBadge.textContent = text;
+    el.privacyBadge.className = `chip ${style}`;
+    quickTranslator = translator;
+    quickOnline = online;
+    el.qtSubmitBtn.disabled = quickBusy || !quickTranslator;
+  }
+
   function renderTelemetry(data) {
     const isOk = data.status === "ok";
-    const translator = { google: "Free Google Translate", openai: "OpenAI-compatible API" }[data.translator_backend];
+    const route = data.effective_translator;
+    const translator = { google: "Free Google Translate", openai: "OpenAI-compatible API" }[route];
+    const unavailable = route === "local_unavailable" || route === "unavailable";
+    if (unavailable) {
+      setPrivacyBadge("OFFLINE · NO MODEL", "chip-danger");
+    } else if (data.online_translation === true && route === "google") {
+      setPrivacyBadge("ONLINE · GOOGLE", "chip-amber", route, true);
+    } else if (data.online_translation === true && route === "openai") {
+      setPrivacyBadge("REMOTE API", "chip-accent", route, true);
+    } else if (data.online_translation === false && (route === "local" || route === "openai")) {
+      setPrivacyBadge("100% LOCAL", "chip-ok", route);
+    } else {
+      setPrivacyBadge("CHECKING PRIVACY", "");
+    }
     el.serverPill.className = `status-pill ${isOk ? "is-online" : "is-starting"}`;
-    el.serverPillText.textContent = isOk ? (translator ? `Ready • ${translator}` : "Ready") : "Starting models…";
+    if (isOk) {
+      el.serverPillText.textContent = translator ? `Ready • ${translator}` : "Ready";
+    } else if (data.status === "degraded") {
+      el.serverPillText.textContent = unavailable ? "Translator unavailable" : "ASR unavailable";
+    } else {
+      el.serverPillText.textContent = "Starting models…";
+    }
 
     const backend = String(data.llama_backend || "cpu").toUpperCase();
     const prof = String(data.hardware_profile || "auto").toUpperCase();
@@ -366,6 +397,7 @@
       renderJobs(data.jobs);
       el.pollStamp.textContent = `Updated ${new Date().toLocaleTimeString()}`;
     } catch {
+      setPrivacyBadge("SERVER OFFLINE", "chip-danger");
       el.serverPill.className = "status-pill is-offline";
       el.serverPillText.textContent = "Server offline";
       el.pollStamp.textContent = "Disconnected — retrying…";
@@ -487,8 +519,10 @@
   el.quickTestForm.addEventListener("submit", async (evt) => {
     evt.preventDefault();
     const text = el.qtInput.value.trim();
-    if (!text) return;
+    const translatorBackend = quickTranslator;
+    if (!text || !translatorBackend || quickBusy) return;
 
+    quickBusy = true;
     el.qtSubmitBtn.disabled = true;
     el.qtLatency.textContent = "Translating…";
     el.qtOutput.hidden = true;
@@ -500,11 +534,13 @@
           text,
           source_lang: el.qtSource.value,
           target_lang: el.qtTarget.value,
+          translator_backend: translatorBackend,
+          online_translation: quickOnline,
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        el.qtOutput.textContent = data.detail || `HTTP ${res.status}`;
+        el.qtOutput.textContent = data.detail?.message || data.detail || `HTTP ${res.status}`;
         el.qtOutput.className = "qt-output is-err";
         el.qtOutput.hidden = false;
         el.qtLatency.textContent = "";
@@ -520,7 +556,8 @@
       el.qtOutput.hidden = false;
       el.qtLatency.textContent = "";
     } finally {
-      el.qtSubmitBtn.disabled = false;
+      quickBusy = false;
+      el.qtSubmitBtn.disabled = !quickTranslator;
     }
   });
 

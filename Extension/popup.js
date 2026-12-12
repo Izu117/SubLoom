@@ -1,5 +1,5 @@
 const DEFAULT_PORT = 8766;
-const LOCAL_UNAVAILABLE = "Local GPU LLM is unavailable on this server — select Auto or Google Translate.";
+const LOCAL_UNAVAILABLE = "Local GPU LLM is unavailable on this server. Select an available translator.";
 
 const DEFAULT_SETTINGS = {
   source_lang: "auto",
@@ -46,6 +46,7 @@ const el = {
 
 let serverOnline = false;
 let serverTranslator = null;
+let availableTranslators = null;
 let serverOnlineTranslation = false;
 let isRunning = false;
 let isBusy = false;
@@ -84,7 +85,7 @@ function readFormSettings() {
 function applyFormSettings(s) {
   el.sourceLangSelect.value = s.source_lang || "auto";
   el.targetLangSelect.value = s.target_lang || "en";
-  el.translatorSelect.value = s.translatorBackend || "auto";
+  el.translatorSelect.value = s.translatorBackend === "external" ? "openai" : (s.translatorBackend || "auto");
   el.pronounsInput.value = s.pronouns || "";
   el.vadSelect.value = String(s.vad_threshold ?? 0.35);
   el.fontSizeRange.value = String(s.fontSize ?? 24);
@@ -125,6 +126,11 @@ function setStatus(text, isErr = false) {
   el.statusMsg.classList.toggle("err", Boolean(isErr));
 }
 
+function selectedTranslator() {
+  const selected = el.translatorSelect.value;
+  return selected === "auto" ? serverTranslator : selected;
+}
+
 function renderButton() {
   el.portInput.disabled = isRunning || isBusy;
   if (isBusy) {
@@ -137,7 +143,8 @@ function renderButton() {
     el.toggleBtn.classList.remove("primary");
     el.toggleBtn.classList.add("stop");
   } else {
-    el.toggleBtn.disabled = !serverOnline || Boolean(el.translatorSelect.selectedOptions[0]?.disabled);
+    el.toggleBtn.disabled = !serverOnline ||
+      (availableTranslators !== null && !availableTranslators.includes(selectedTranslator()));
     el.toggleBtn.textContent = "Start live subtitles on this tab";
     el.toggleBtn.classList.remove("stop");
     el.toggleBtn.classList.add("primary");
@@ -146,22 +153,26 @@ function renderButton() {
 
 function renderTranslatorHealth(data) {
   serverTranslator = data?.translator_backend || null;
+  availableTranslators = Array.isArray(data?.available_translators) ? data.available_translators : null;
   serverOnlineTranslation = Boolean(data?.online_translation);
   const local = el.translatorSelect.querySelector('[value="local"]');
-  local.disabled = Array.isArray(data?.available_translators) && !data.available_translators.includes("local");
+  local.disabled = availableTranslators !== null && !availableTranslators.includes("local");
   local.textContent = local.disabled ? "Local GPU LLM (Unavailable on this server)" : "Local GPU LLM (100% Offline)";
+  const openai = el.translatorSelect.querySelector('[value="openai"]');
+  openai.disabled = !availableTranslators?.includes("openai");
+  openai.hidden = openai.disabled && el.translatorSelect.value !== "openai";
   renderTranslatorNotice();
 }
 
 function renderTranslatorNotice() {
-  const selected = el.translatorSelect.value;
-  const unavailable = Boolean(el.translatorSelect.selectedOptions[0]?.disabled);
+  const selected = selectedTranslator();
+  const unavailable = selected === "local" && availableTranslators !== null && !availableTranslators.includes("local");
   let notice = "";
   if (unavailable) {
     notice = LOCAL_UNAVAILABLE;
-  } else if (selected === "google" || (selected === "auto" && serverTranslator === "google")) {
+  } else if (selected === "google") {
     notice = "Online mode: sends transcript text to Google Translate (0 VRAM)";
-  } else if (selected === "auto" && serverTranslator === "openai" && serverOnlineTranslation) {
+  } else if (selected === "openai" && serverOnlineTranslation) {
     notice = "Online mode: sends transcript text to remote OpenAI-compatible API";
   }
   if (el.onlineNotice.textContent !== notice) {
@@ -210,7 +221,7 @@ async function refreshHealth() {
       renderButton();
       return;
     }
-    serverOnline = data.status === "ok";
+    serverOnline = data.asr_ready ?? (data.asr_status ? data.asr_status === "ready" : data.status === "ok");
     renderTranslatorHealth(data);
     el.serverDot.classList.toggle("online", serverOnline);
     const tierTag = data.hardware_profile ? `[${data.hardware_profile}] ` : "";
@@ -280,6 +291,11 @@ async function saveAndPushConfig() {
 
 async function init() {
   const stored = await chrome.storage.local.get(["subloomSettings", "subtitlesOpenSettings", "subloomLiveHistory"]);
+  const openai = document.createElement("option");
+  openai.value = "openai";
+  openai.textContent = "OpenAI-compatible API";
+  openai.hidden = openai.disabled = true;
+  el.translatorSelect.append(openai);
   applyFormSettings({ ...DEFAULT_SETTINGS, ...(stored.subtitlesOpenSettings || {}), ...(stored.subloomSettings || {}) });
   renderTranslatorNotice();
   if (stored.subloomLiveHistory) {
@@ -334,10 +350,12 @@ async function init() {
         await chrome.runtime.sendMessage({ type: "STOP_LIVE" });
         isRunning = false;
         localErrorPinned = true;
+        const stopped = await chrome.runtime.sendMessage({ type: "GET_STATE" }).catch(() => null);
         setStatus(
-          historyLineCount > 0
+          stopped?.lastError || (historyLineCount > 0
             ? `Stopped. ${historyLineCount} line(s) ready to export.`
-            : "Stopped."
+            : "Stopped."),
+          Boolean(stopped?.lastError)
         );
       } else {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -350,7 +368,6 @@ async function init() {
           type: "START_LIVE",
           tabId: tab.id,
           tabTitle: tab.title || "",
-          tabUrl: tab.url || "",
           settings
         });
         if (!resp || !resp.ok) {

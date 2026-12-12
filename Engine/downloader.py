@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib.request import Request, urlopen
 import zipfile
 
+from Engine import __version__
 from Engine.config import (
     ASR_MODEL_SPECS,
     BIN_DIR,
@@ -21,12 +24,13 @@ from Engine.config import (
     LLAMA_SERVER,
     LLM_DIR,
     LLM_MODEL_SPECS,
+    LOCAL_CONFIG_PATH,
     configure_env,
+    detect_installed_llama_backends,
     get_install_profile,
     has_asr_model,
     has_llm_model,
     load_local_config,
-    save_local_config,
 )
 from Engine.hardware import GpuInfo, HardwareProfile, detect_gpu_info
 
@@ -60,7 +64,11 @@ def plan_downloads(
 
     if no_llm:
         llm_ids = []
-    backend_changed = not no_llm and installed_llama_backend not in (None, effective_backend)
+    detected_backends = detect_installed_llama_backends(LLAMA_SERVER) if not no_llm else set()
+    backend_changed = not no_llm and (
+        installed_llama_backend not in (None, effective_backend)
+        or bool(detected_backends and effective_backend not in detected_backends)
+    )
     need_llama = not no_llm and (not LLAMA_SERVER.is_file() or backend_changed)
 
     return {
@@ -101,7 +109,7 @@ def _download_file(url: str, dest: Path, *, retries: int = 3) -> None:
 
     for attempt in range(1, max(1, retries) + 1):
         try:
-            req = Request(url, headers={"User-Agent": "SubLoom-Downloader/1.1"})
+            req = Request(url, headers={"User-Agent": f"SubLoom/{__version__}"})
             with urlopen(req, timeout=180) as resp, part_path.open("wb") as out:
                 total_hdr = resp.headers.get("Content-Length")
                 total_bytes = int(total_hdr) if (total_hdr and total_hdr.isdigit()) else 0
@@ -162,24 +170,33 @@ def download_ffmpeg() -> Path:
 
 def select_llama_release_assets(assets: list[dict[str, Any]], backend: str) -> list[str]:
     """Choose the matching Windows x64 llama.cpp release zip URL(s) for 'vulkan', 'cuda', or 'cpu'."""
-    urls: list[str] = []
-    names_to_urls = {str(a.get("name", "")): str(a.get("browser_download_url", "")) for a in assets}
+    _, urls = select_llama_release_assets_with_backend(assets, backend)
+    return urls
+
+
+def select_llama_release_assets_with_backend(
+    assets: list[dict[str, Any]], backend: str,
+) -> tuple[str, list[str]]:
+    """Return the selected backend and archive URLs, including on fallback."""
+    names_to_urls = {
+        str(asset.get("name", "")).lower(): str(asset["browser_download_url"])
+        for asset in assets if asset.get("browser_download_url")
+    }
 
     if backend == "cuda":
         # Prefer CUDA 12.4 for broad RTX 20xx-50xx driver compatibility, or fall back to another matched CUDA version.
         chosen_ver: str | None = None
         main_asset = next(
-            (u for n, u in names_to_urls.items() if "bin-win-cuda-12.4-x64.zip" in n.lower() and "cudart" not in n.lower()),
+            (u for n, u in names_to_urls.items() if "bin-win-cuda-12.4-x64.zip" in n and "cudart" not in n),
             None,
         )
         if main_asset:
             chosen_ver = "12.4"
         else:
             for name, url in names_to_urls.items():
-                low = name.lower()
-                if "cudart" in low:
+                if "cudart" in name:
                     continue
-                m = _CUDA_VER_RE.search(low)
+                m = _CUDA_VER_RE.search(name)
                 if m:
                     main_asset = url
                     chosen_ver = m.group(1)
@@ -188,39 +205,28 @@ def select_llama_release_assets(assets: list[dict[str, Any]], backend: str) -> l
         cudart_asset = None
         if chosen_ver:
             cudart_asset = next(
-                (u for n, u in names_to_urls.items() if f"cudart-llama-bin-win-cuda-{chosen_ver}-x64.zip" in n.lower()),
+                (u for n, u in names_to_urls.items() if f"cudart-llama-bin-win-cuda-{chosen_ver}-x64.zip" in n),
                 None,
             ) or next(
-                (u for n, u in names_to_urls.items() if "cudart" in n.lower() and f"cuda-{chosen_ver}" in n.lower() and "x64.zip" in n.lower()),
+                (u for n, u in names_to_urls.items() if "cudart" in n and f"cuda-{chosen_ver}-" in n and n.endswith("x64.zip")),
                 None,
             )
         if main_asset:
-            urls.append(main_asset)
-        if cudart_asset:
-            urls.append(cudart_asset)
-    elif backend == "cpu":
-        cpu_asset = next(
-            (u for n, u in names_to_urls.items() if "bin-win-cpu-x64.zip" in n.lower()),
-            None,
-        )
-        if cpu_asset:
-            urls.append(cpu_asset)
+            return "cuda", [main_asset, cudart_asset] if cudart_asset else [main_asset]
     else:
-        vulkan_asset = next(
-            (u for n, u in names_to_urls.items() if "bin-win-vulkan-x64.zip" in n.lower()),
+        preferred = "cpu" if backend == "cpu" else "vulkan"
+        asset = next(
+            (u for n, u in names_to_urls.items() if f"bin-win-{preferred}-x64.zip" in n),
             None,
         )
-        if vulkan_asset:
-            urls.append(vulkan_asset)
+        if asset:
+            return preferred, [asset]
 
-    if not urls:
-        fallback = next(
-            (u for n, u in names_to_urls.items() if "bin-win-vulkan-x64.zip" in n.lower() or "bin-win-cpu-x64.zip" in n.lower()),
-            None,
-        )
-        if fallback:
-            urls.append(fallback)
-    return urls
+    for name, url in names_to_urls.items():
+        for fallback in ("vulkan", "cpu"):
+            if f"bin-win-{fallback}-x64.zip" in name:
+                return fallback, [url]
+    return "", []
 
 
 def select_llama_release_from_list(
@@ -228,35 +234,54 @@ def select_llama_release_from_list(
     backend: str,
 ) -> tuple[str, list[str]]:
     """Scan recent GitHub releases (including rolling bXXXXX prereleases) for Windows x64 binaries."""
+    tag, _, urls = _select_llama_release_with_backend(releases, backend)
+    return tag, urls
+
+
+def _select_llama_release_with_backend(
+    releases: list[dict[str, Any]], backend: str,
+) -> tuple[str, str, list[str]]:
     for rel in releases:
         if not isinstance(rel, dict) or rel.get("draft"):
             continue
         assets = rel.get("assets") or []
-        urls = select_llama_release_assets(assets, backend)
+        actual_backend, urls = select_llama_release_assets_with_backend(assets, backend)
         if urls:
-            return str(rel.get("tag_name") or "unknown"), urls
-    return "", []
+            return str(rel.get("tag_name") or "unknown"), actual_backend, urls
+    return "", "", []
 
 
 def download_llama_server(backend: str, *, force: bool = False) -> Path:
     """Fetch latest prebuilt Windows x64 llama-server (Vulkan for GTX, CUDA for RTX, CPU fallback)."""
     if LLAMA_SERVER.is_file() and not force:
-        return LLAMA_SERVER
-    LLAMA_DIR.mkdir(parents=True, exist_ok=True)
+        detected_backends = detect_installed_llama_backends(LLAMA_SERVER)
+        if not detected_backends or backend in detected_backends:
+            return LLAMA_SERVER
+    with _replace_llama_server(backend):
+        pass
+    return LLAMA_SERVER
+
+
+@contextmanager
+def _replace_llama_server(backend: str) -> Iterator[str]:
+    """Stage a full replacement and keep the old install until config is committed."""
+    if LLAMA_SERVER != LLAMA_DIR / "llama-server.exe":
+        raise RuntimeError("The configured llama-server path is outside the managed installation.")
     print(f"[download] Querying recent ggml-org/llama.cpp releases (backend={backend})...", flush=True)
-    req = Request(LLAMA_RELEASES_API, headers={"User-Agent": "SubLoom-Downloader/1.1"})
+    req = Request(LLAMA_RELEASES_API, headers={"User-Agent": f"SubLoom/{__version__}"})
     with urlopen(req, timeout=30) as resp:
         payload = json.load(resp)
 
     releases = payload if isinstance(payload, list) else [payload]
-    tag, urls = select_llama_release_from_list(releases, backend)
+    tag, actual_backend, urls = _select_llama_release_with_backend(releases, backend)
     if not urls:
         raise RuntimeError(f"No matching Windows x64 llama.cpp release asset found for backend={backend!r}.")
 
-    print(f"[download] Selected llama.cpp release {tag} ({len(urls)} archive(s))", flush=True)
-    with tempfile.TemporaryDirectory() as tmp:
+    print(f"[download] Selected llama.cpp release {tag} (backend={actual_backend}, {len(urls)} archive(s))", flush=True)
+    LLAMA_DIR.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=LLAMA_DIR.parent) as tmp:
         stage_dir = Path(tmp) / "stage"
-        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir.mkdir()
         for idx, url in enumerate(urls):
             zip_path = Path(tmp) / f"llama_{idx}.zip"
             print(f"[download] Fetching {url}...", flush=True)
@@ -270,22 +295,60 @@ def download_llama_server(backend: str, *, force: bool = False) -> Path:
                         with zf.open(member) as src, (stage_dir / filename).open("wb") as dst:
                             shutil.copyfileobj(src, dst)
 
-        if not (stage_dir / "llama-server.exe").is_file():
+        staged_server = stage_dir / "llama-server.exe"
+        if not staged_server.is_file():
             raise RuntimeError(f"llama-server.exe was not found in extracted release {tag}")
+        try:
+            version = subprocess.run(
+                [str(staged_server.resolve()), "--version"], cwd=stage_dir,
+                capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"Staged llama-server --version could not run for release {tag}: {exc}") from exc
+        if version.returncode != 0:
+            raise RuntimeError(f"Staged llama-server --version failed for release {tag} (exit {version.returncode}).")
 
-        # Remove stale binaries when replacing/switching backends (e.g. Vulkan <-> CUDA).
-        for old_file in LLAMA_DIR.iterdir():
-            if old_file.is_file() and old_file.suffix.lower() in (".exe", ".dll"):
-                old_file.unlink(missing_ok=True)
+        backup_root = None
+        if LLAMA_DIR.is_dir():
+            # Preserve user files while dropping stale executables/DLLs from the old backend.
+            for entry in LLAMA_DIR.iterdir():
+                if entry.is_dir():
+                    shutil.copytree(entry, stage_dir / entry.name, symlinks=True)
+                elif entry.suffix.lower() not in (".exe", ".dll"):
+                    shutil.copy2(entry, stage_dir, follow_symlinks=False)
+            backup_root = Path(tempfile.mkdtemp(prefix="llama-backup-", dir=LLAMA_DIR.parent))
+            try:
+                LLAMA_DIR.rename(backup_root / "llama")
+            except OSError:
+                backup_root.rmdir()
+                raise
+        try:
+            stage_dir.rename(LLAMA_DIR)
+            try:
+                yield actual_backend
+            except BaseException:
+                LLAMA_DIR.rename(stage_dir)
+                raise
+        except BaseException:
+            if backup_root is not None:
+                (backup_root / "llama").rename(LLAMA_DIR)
+                backup_root.rmdir()
+            raise
+        if backup_root is not None:
+            shutil.rmtree(backup_root, ignore_errors=True)
+    print(f"[download] Installed {LLAMA_SERVER} (release={tag}, backend={actual_backend})", flush=True)
 
-        for staged in stage_dir.iterdir():
-            if staged.is_file():
-                shutil.move(str(staged), str(LLAMA_DIR / staged.name))
 
-    if not LLAMA_SERVER.is_file():
-        raise RuntimeError(f"llama-server.exe was not found after extracting into {LLAMA_DIR}")
-    print(f"[download] Installed {LLAMA_SERVER} (release={tag}, backend={backend})", flush=True)
-    return LLAMA_SERVER
+def _commit_local_config(cfg: dict[str, Any]) -> None:
+    stream = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=LOCAL_CONFIG_PATH.parent, delete=False)
+    try:
+        staged = Path(stream.name)
+        with stream:
+            json.dump(cfg, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        staged.replace(LOCAL_CONFIG_PATH)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def download_models(plan: dict[str, Any]) -> None:
@@ -342,18 +405,18 @@ def main() -> int:
         print(json.dumps({"gpu": gpu.__dict__, "plan": plan}, ensure_ascii=False, indent=2))
         return 0
 
-    cfg["profile"] = profile.id
-    cfg["gpu_detected"] = gpu.name
-    save_local_config(cfg)
-
     if plan["need_ffmpeg"]:
         download_ffmpeg()
-    if plan["need_llama_server"]:
-        download_llama_server(plan["llama_backend"], force=bool(plan["llama_backend_changed"]))
-        cfg["llama_backend"] = plan["llama_backend"]
-        save_local_config(cfg)
     if not args.skip_models:
         download_models(plan)
+
+    cfg["profile"] = profile.id
+    if plan["need_llama_server"]:
+        with _replace_llama_server(plan["llama_backend"]) as actual_backend:
+            cfg["llama_backend"] = actual_backend
+            _commit_local_config(cfg)
+    else:
+        _commit_local_config(cfg)
 
     print(f"[download] All assets ready for profile '{profile.id}'.", flush=True)
     return 0

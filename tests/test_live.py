@@ -6,7 +6,10 @@ from contextlib import asynccontextmanager, contextmanager
 from http.client import IncompleteRead
 from io import BytesIO
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -497,6 +500,127 @@ def test_live_server_ws_backend_hot_switch(monkeypatch) -> None:
     assert len(client.calls) == len(google.calls) == 1
 
 
+def _use_deterministic_vad(monkeypatch) -> None:
+    monkeypatch.setattr(
+        live_server, "StreamingSpeechSegmenter",
+        lambda **settings: StreamingSpeechSegmenter(
+            **settings, min_speech_ms=150, enable_speaker_split=False,
+            speech_prob_fn=lambda _: 0.9,
+        ),
+    )
+
+
+def test_backend_switch_discards_partial_utterance(monkeypatch) -> None:
+    _use_deterministic_vad(monkeypatch)
+    heard = []
+
+    class Asr(_MockAsr):
+        def transcribe(self, pcm, source_lang):
+            heard.append(pcm.copy())
+            return "ありがとう", "ja", 1
+
+    google = _MockGoogle()
+    local = _MockLiveLLM(lambda _: {"text": "Local."})
+    with TestClient(create_app(Asr(), local, google_client=google)) as http, http.websocket_connect("/ws/live") as ws:
+        assert ws.receive_json()["translator_backend"] == "local"
+        ws.send_json({"type": "config", "drafts": False})
+        assert ws.receive_json()["state"] == "configured"
+        ws.send_bytes(np.full(512 * 12 + 37, 12000, dtype="<i2").tobytes())
+        ws.send_json({"type": "config", "translator_backend": "google"})
+        assert ws.receive_json()["translator_backend"] == "google"
+        ws.send_bytes(np.full(512 * 12 + 19, -8000, dtype="<i2").tobytes())
+        ws.send_json({"type": "flush"})
+        assert ws.receive_json()["state"] == "processing"
+        assert ws.receive_json()["text"] == "Thank you."
+        assert ws.receive_json()["state"] == "listening"
+        assert ws.receive_json()["state"] == "flushed"
+        ws.send_bytes(np.full(512 * 12, 12000, dtype="<i2").tobytes())
+        ws.send_json({"type": "config", "translator_backend": "local", "source_lang": "invalid"})
+        assert ws.receive_json()["type"] == "error"
+        ws.send_json({"type": "config", "translator_backend": "google"})
+        assert ws.receive_json()["translator_backend"] == "google"
+        ws.send_json({"type": "flush"})
+        assert ws.receive_json()["state"] == "flushed"
+
+    assert len(heard) == 1 and heard[0].size == 512 * 12 + 19
+    assert np.all(heard[0] < 0)
+    assert google.calls == [("ありがとう", "ja", "en")]
+    assert local.calls == []
+
+
+def test_source_switch_resets_context_and_queue(monkeypatch) -> None:
+    _use_deterministic_vad(monkeypatch)
+    client = _MockLiveLLM(lambda _: {"text": "Hello."})
+    app = create_app(_MockAsr(), client)
+    translation_waiting = threading.Event()
+    run_on_gpu = live_server._run_on_gpu
+
+    async def observe_translation_wait(lock, *args, **kwargs):
+        if lock is app.state.llm_lock:
+            translation_waiting.set()
+        return await run_on_gpu(lock, *args, **kwargs)
+
+    monkeypatch.setattr(live_server, "_run_on_gpu", observe_translation_wait)
+    with TestClient(app) as http, http.websocket_connect("/ws/live") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "config", "source_lang": "ja", "drafts": False})
+        assert ws.receive_json()["source_lang"] == "ja"
+        ws.send_json({"type": "cc", "text": "こんにちは"})
+        assert ws.receive_json()["text"] == "Hello."
+        translation_waiting.clear()
+
+        http.portal.call(app.state.llm_lock.acquire)
+        try:
+            ws.send_json({"type": "cc", "text": "ありがとう"})
+            assert translation_waiting.wait(timeout=2)
+            ws.send_json({"type": "cc", "text": "さようなら"})
+            ws.send_bytes(np.full(512 * 12 + 17, 12000, dtype="<i2").tobytes())
+            ws.send_json({"type": "config", "source_lang": "ko"})
+            assert ws.receive_json()["source_lang"] == "ko"
+        finally:
+            http.portal.call(app.state.llm_lock.release)
+        ws.send_json({"type": "flush"})
+        assert ws.receive_json() == {"type": "status", "state": "flushed"}
+        ws.send_json({"type": "cc", "text": "안녕하세요"})
+        assert ws.receive_json()["lang"] == "ko"
+
+    assert [call["user"]["current"] for call in client.calls] == ["こんにちは", "안녕하세요"]
+    assert client.calls[-1]["user"]["previous_context"] == []
+
+
+def test_flush_waits_for_final_subtitle_before_acknowledging(monkeypatch) -> None:
+    _use_deterministic_vad(monkeypatch)
+    client = _MockLiveLLM(lambda _: {"text": "Final line."})
+    with TestClient(create_app(_MockAsr(), client)) as http, http.websocket_connect("/ws/live") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        ws.send_json({"type": "config", "drafts": False})
+        assert ws.receive_json()["state"] == "configured"
+        ws.send_bytes(np.full(512 * 12, 12000, dtype="<i2").tobytes())
+        ws.send_json({"type": "flush"})
+        assert ws.receive_json()["state"] == "processing"
+        assert ws.receive_json()["text"] == "Final line."
+        assert ws.receive_json()["state"] == "listening"
+        assert ws.receive_json()["state"] == "flushed"
+
+
+def test_flush_timeout_does_not_acknowledge_undelivered_cue(monkeypatch) -> None:
+    monkeypatch.setattr(live_server, "_FLUSH_TIMEOUT_SEC", 0.05)
+    client = _MockLiveLLM(lambda _: {"text": "Delayed line."})
+    app = create_app(_MockAsr(), client)
+    with TestClient(app) as http, http.websocket_connect("/ws/live") as ws:
+        assert ws.receive_json()["type"] == "ready"
+        http.portal.call(app.state.llm_lock.acquire)
+        try:
+            ws.send_json({"type": "cc", "text": "こんにちは"})
+            ws.send_json({"type": "flush"})
+            error = ws.receive_json()
+            assert error["type"] == "error" and error["code"] == "flush_timeout"
+            assert client.calls == []
+        finally:
+            http.portal.call(app.state.llm_lock.release)
+        assert ws.receive_json()["text"] == "Delayed line."
+
+
 @pytest.mark.parametrize("first_asr_text", ["ありがとうございます", ""])
 def test_live_server_ws_recovers_after_failed_or_empty_segment(monkeypatch, first_asr_text) -> None:
     class Segmenter:
@@ -581,33 +705,205 @@ def test_runtime_backend_selection_and_asset_fallback(monkeypatch, tmp_path) -> 
     monkeypatch.setattr(live_server, "llama_server", launch)
     monkeypatch.setattr(live_server, "LLAMA_SERVER", llama)
     monkeypatch.setenv("SUBLOOM_LLM_API_KEY", "test-key")
+    google = _MockGoogle()
+    monkeypatch.setattr(live_server, "GoogleFreeTranslator", lambda: google)
+    cue = {"text": "ありがとう", "source_lang": "ja", "target_lang": "en"}
 
     with pytest.raises(FileNotFoundError, match="llama-server.exe"):
         build_runtime_app(profile_name="gtx-low", translator="local")
     with pytest.raises(ValueError, match="requires --llm-url"):
         build_runtime_app(profile_name="gtx-low", translator="openai")
+    # Missing local assets used to route the default request to Google.
     with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
-        assert http.get("/health").json()["translator_backend"] == "google"
+        for route in ("/health", "/api/health", "/api/status"):
+            health = http.get(route).json()
+            assert health["effective_translator"] == "local_unavailable"
+            assert health["online_translation"] is False
+            assert health["status"] == "degraded" and health["asr_status"] == "ready"
+            assert health["translation_error"]["code"] == "local_translator_unavailable"
+        for payload in (cue, {**cue, "translator_backend": "auto"}, {**cue, "translator_backend": "local"}):
+            unavailable = http.post("/api/translate-text", json=payload)
+            assert unavailable.status_code == 503
+            assert unavailable.json()["detail"]["code"] == "local_translator_unavailable"
+        with http.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"type": "config"})
+            assert ws.receive_json()["code"] == "local_translator_unavailable"
+    assert google.calls == []
+    with TestClient(build_runtime_app(profile_name="gtx-low", allow_online_translation=True)) as http:
+        assert http.get("/api/status").json()["effective_translator"] == "google"
 
     llama.touch()
     with pytest.raises(FileNotFoundError, match="model.gguf"):
         build_runtime_app(profile_name="gtx-low", translator="local")
     gguf.touch()
     with TestClient(build_runtime_app(profile_name="lite")) as http:
-        assert http.get("/health").json()["translator_backend"] == "google"
+        health = http.get("/health").json()
+        assert health["translator_backend"] == health["effective_translator"] == "google"
+        assert health["online_translation"] is True
+        assert http.post("/api/translate-text", json=cue).json()["text"] == "Thank you."
     with TestClient(build_runtime_app(profile_name="gtx-low", translator="google")) as http:
         assert http.app.state.llm_client is None
-    with TestClient(build_runtime_app(profile_name="gtx-low", llm_url="https://api.example.test/v1", llm_model="demo")) as http:
+        assert http.post("/api/translate-text", json=cue).json()["text"] == "Thank you."
+    with TestClient(build_runtime_app(
+        profile_name="gtx-low", translator="external", llm_url="https://api.example.test/v1", llm_model="demo",
+    )) as http:
         health = http.get("/health").json()
         assert health["status"] == "ok"
         assert health["available_translators"] == ["openai", "google"]
         assert health["translator_backend"] == "openai" and health["online_translation"] is True
+        assert health["effective_translator"] == "openai"
         assert health["gpu_layers"] == 0 and health["llm"] == "demo"
         assert http.app.state.llm_client.api_key == "test-key"
+        stale = http.post("/api/translate-text", json={**cue, "translator_backend": "external", "online_translation": False})
+        assert stale.status_code == 409
+        assert stale.json()["detail"]["code"] == "translation_route_changed"
+        with http.websocket_connect("/ws/live") as ws:
+            assert "openai" in ws.receive_json()["available_translators"]
+            ws.send_json({"type": "config", "translator_backend": "external"})
+            configured = ws.receive_json()
+            assert configured["state"] == "configured" and configured["translator_backend"] == "openai"
     assert spawned == []
     with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
         assert http.get("/health").json()["translator_backend"] == "local"
     assert spawned == [gguf]
+
+    @contextmanager
+    def fail_launch(*args, **kwargs):
+        raise RuntimeError("model failed to start")
+        yield
+
+    monkeypatch.setattr(live_server, "llama_server", fail_launch)
+    with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
+        health = http.get("/api/health").json()
+        assert health["status"] == "degraded"
+        assert health["effective_translator"] == "local_unavailable"
+        assert health["translation_error"]["code"] == "local_translator_unavailable"
+
+
+def test_ws_live_missing_local_allows_only_explicit_google(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(live_server, "detect_gpu_info", lambda: GpuInfo("CPU", 0, 0, 0, False))
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    monkeypatch.setattr(live_server, "configure_env", lambda: None)
+    monkeypatch.setattr(live_server, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(live_server, "LLAMA_SERVER", tmp_path / "llama-server.exe")
+    monkeypatch.setattr(live_server, "resolve_llm_path", lambda _: tmp_path / "missing.gguf")
+    monkeypatch.setattr(live_server.LiveAsrEngine, "load", lambda self: None)
+    monkeypatch.setattr(live_server.LiveAsrEngine, "warmup", lambda self: None)
+    google = _MockGoogle()
+    monkeypatch.setattr(live_server, "GoogleFreeTranslator", lambda: google)
+    cc = {"type": "cc", "text": "ありがとう", "lang": "ja"}
+
+    with TestClient(build_runtime_app(profile_name="gtx-low")) as http:
+        health = http.get("/api/health").json()
+        assert health["status"] == "degraded" and health["asr_ready"] is True
+        assert health["available_translators"] == ["google"]
+        for backend in ("auto", "local"):
+            with http.websocket_connect("/ws/live") as ws:
+                assert ws.receive_json()["type"] == "ready"
+                ws.send_json(cc)
+                ws.send_json({"type": "config", "translator_backend": backend})
+                assert ws.receive_json()["code"] == "local_translator_unavailable"
+                ws.send_json(cc)
+                ws.send_json({"type": "ping"})
+                assert ws.receive_json() == {"type": "status", "state": "pong"}
+        assert google.calls == []
+
+        with http.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["type"] == "ready"
+            ws.send_json({"type": "config", "translator_backend": "google"})
+            configured = ws.receive_json()
+            assert configured["state"] == "configured" and configured["translator_backend"] == "google"
+            ws.send_json(cc)
+            assert ws.receive_json()["text"] == "Thank you."
+    assert len(google.calls) == 1
+
+
+def test_live_health_reports_installed_llama_backend(monkeypatch, tmp_path) -> None:
+    server = tmp_path / "llama-server.exe"
+    server.touch()
+    (tmp_path / "ggml-vulkan.dll").touch()
+    monkeypatch.setattr(live_server, "LLAMA_SERVER", server)
+    monkeypatch.setattr(live_server, "detect_gpu_info", lambda: GpuInfo("RTX 4060", 8192, 8, 9, True))
+    monkeypatch.setattr(live_server, "load_local_config", lambda: {"llama_backend": "cuda"})
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    http = TestClient(build_runtime_app(profile_name="rtx-mid", translator="google"))
+    assert http.get("/api/health").json()["llama_backend"] == "vulkan"
+
+
+def test_health_reports_degraded_after_local_llama_exit(monkeypatch) -> None:
+    stopped = threading.Event()
+
+    class LocalClient(_MockLiveLLM):
+        def request(self, route, *, timeout):
+            assert route == "/health" and timeout == 1
+            if stopped.is_set():
+                raise ConnectionRefusedError("llama-server exited")
+            return {"status": "ok"}
+
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    local = LocalClient(lambda _: {"text": "Hello."})
+    google = _MockGoogle()
+    with TestClient(create_app(_MockAsr(), local, google_client=google)) as http:
+        assert http.get("/api/health").json()["status"] == "ok"
+        stopped.set()
+        health = http.get("/api/status").json()
+        assert health["status"] == "degraded"
+        assert health["asr_status"] == "ready"
+        assert health["effective_translator"] == "local_unavailable"
+        assert health["online_translation"] is False
+        assert health["available_translators"] == ["google"]
+        reply = http.post("/api/translate-text", json={"text": "こんにちは", "source_lang": "ja"})
+        assert reply.status_code == 503
+        assert reply.json()["detail"]["code"] == "local_translator_unavailable"
+    assert local.calls == google.calls == []
+
+
+def test_health_reports_asr_warmup_failure(monkeypatch) -> None:
+    monkeypatch.setattr(live_server, "detect_gpu_info", lambda: GpuInfo("CPU", 0, 0, 0, False))
+    monkeypatch.setattr(live_server, "configure_env", lambda: None)
+    monkeypatch.setattr(live_server, "register_cuda_dlls", lambda: None)
+    monkeypatch.setattr(live_server, "query_vram_mb", lambda: {})
+    monkeypatch.setattr(live_server.LiveAsrEngine, "load", lambda self: None)
+
+    def fail_warmup(*args):
+        raise RuntimeError("device failed during warmup")
+
+    monkeypatch.setattr(live_server.LiveAsrEngine, "transcribe", fail_warmup)
+    with TestClient(build_runtime_app(profile_name="lite")) as http:
+        health = http.get("/api/health").json()
+        assert health["status"] == "degraded"
+        assert health["asr_status"] == "failed"
+        assert health["effective_translator"] == "google"
+        with http.websocket_connect("/ws/live") as ws:
+            assert ws.receive_json()["type"] == "error"
+
+
+def test_gpu_telemetry_is_nonblocking_and_cached_across_endpoints(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    queries = []
+
+    def query():
+        queries.append(threading.get_ident())
+        started.set()
+        release.wait(timeout=3)
+        return {"vram_used_mb": 100, "vram_total_mb": 1000, "vram_free_mb": 900}
+
+    monkeypatch.setattr(live_server, "query_vram_mb", query)
+    with TestClient(create_app(_MockAsr(), default_translator="google")) as http:
+        try:
+            assert http.get("/api/health").json()["vram_used_mb"] is None
+            assert started.wait(timeout=2)
+            assert http.get("/api/status").json()["vram_used_mb"] is None
+            assert len(queries) == 1
+        finally:
+            release.set()
+        deadline = time.monotonic() + 2
+        while http.get("/api/status").json()["vram_used_mb"] is None:
+            assert time.monotonic() < deadline
+        assert http.get("/api/health").json()["vram_used_mb"] == 100
+        assert len(queries) == 1
 
 
 def test_live_server_health_rest_and_ws_protocol() -> None:
@@ -1033,6 +1329,109 @@ def test_offline_job_cancellation(tmp_path: Path) -> None:
                     break
                 time.sleep(0.05)
             assert state == "cancelled"
+    finally:
+        manager.shutdown()
+
+
+def _submit_offline_test_job(manager: OfflineJobManager, job_id: str) -> OfflineJob:
+    return manager.submit_job(
+        job_id=job_id, filename="clip.srt", input_path=Path("clip.srt"),
+        source_lang="ja", target_lang="en", profile="gtx-low",
+    )
+
+
+@pytest.mark.parametrize("before_registration", [True, False], ids=["during-spawn", "after-spawn"])
+def test_offline_cancellation_kills_silent_subprocess_tree(monkeypatch, tmp_path, before_registration) -> None:
+    ready_path = tmp_path / "child-ready"
+    child_script = (
+        "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(15)"
+    )
+    parent_script = (
+        "import subprocess, sys, time; "
+        "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]], stdout=sys.stdout, stderr=sys.stderr); "
+        "time.sleep(15)"
+    )
+    real_popen = subprocess.Popen
+    spawned = threading.Event()
+    resume_spawn = threading.Event()
+    pipe_eof = threading.Event()
+    manager = OfflineJobManager(output_dir=tmp_path)
+
+    def launch(cmd, **kwargs):
+        if cmd[:3] != [sys.executable, "-X", "utf8"]:
+            return real_popen(cmd, **kwargs)
+        gate = "import sys; sys.stdin.buffer.read(1) or sys.exit(1); " if kwargs.get("stdin") == subprocess.PIPE else ""
+        proc = real_popen([sys.executable, "-c", gate + parent_script, child_script, str(ready_path)], **kwargs)
+        assert proc.stdout is not None
+        inherited_pipe = os.dup(proc.stdout.fileno())
+
+        def watch_pipe():
+            # EOF requires both quiet processes to release their copy of stdout.
+            with os.fdopen(inherited_pipe, "rb") as stream:
+                if stream.read(1) == b"":
+                    pipe_eof.set()
+
+        threading.Thread(target=watch_pipe, daemon=True).start()
+        spawned.set()
+        if before_registration:
+            resume_spawn.wait(timeout=8)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    try:
+        job = _submit_offline_test_job(manager, "silent")
+        assert spawned.wait(timeout=5)
+        if not before_registration or os.name != "nt":
+            deadline = time.monotonic() + 5
+            while not ready_path.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready_path.is_file(), "The subprocess must have a live child before cancellation"
+        if not before_registration:
+            deadline = time.monotonic() + 2
+            while manager._active_proc is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert manager._active_proc is not None
+        assert manager.cancel_job(job.id) is job
+        resume_spawn.set()
+        assert pipe_eof.wait(timeout=5), "A descendant still holds the subprocess stdout pipe"
+        deadline = time.monotonic() + 2
+        while job.status == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert job.status == "cancelled"
+    finally:
+        resume_spawn.set()
+        manager.shutdown()
+
+
+def test_offline_history_trims_only_terminal_jobs(tmp_path: Path) -> None:
+    blocked = threading.Event()
+
+    def runner(job, _on_log, cancel_event):
+        if job.id == "running":
+            blocked.set()
+            cancel_event.wait(timeout=5)
+        return {}
+
+    manager = OfflineJobManager(output_dir=tmp_path, runner=runner)
+    try:
+        old = _submit_offline_test_job(manager, "older-completed")
+        recent = _submit_offline_test_job(manager, "newer-completed")
+        active = _submit_offline_test_job(manager, "running")
+        assert blocked.wait(timeout=3)
+        assert old.status == recent.status == "completed"
+        queued = [_submit_offline_test_job(manager, f"queued-{i}") for i in range(28)]
+        assert len(manager.list_jobs()) == 30
+        assert manager.get_job(old.id) is None
+        assert manager.get_job(recent.id) is recent
+
+        queued.extend(_submit_offline_test_job(manager, f"extra-{i}") for i in range(3))
+        assert manager.active_count() == len(queued) + 1 == 32
+        assert {job["id"] for job in manager.list_jobs()} == {active.id, *(job.id for job in queued)}
+        assert manager.get_job(recent.id) is None
+        for job in queued[:2]:
+            assert manager.cancel_job(job.id).status == "cancelled"
+        assert len(manager.list_jobs()) == 30
+        assert manager.get_job(active.id) is active
     finally:
         manager.shutdown()
 

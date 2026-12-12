@@ -30,7 +30,6 @@
     return {
       sessionStartedAt: Number(info.sessionStartedAt || 0) || null,
       tabTitle: typeof info.tabTitle === "string" ? info.tabTitle : "",
-      tabUrl: typeof info.tabUrl === "string" ? info.tabUrl : "",
       sourceLang: typeof info.sourceLang === "string" && info.sourceLang ? info.sourceLang : "auto",
       targetLang: typeof info.targetLang === "string" && info.targetLang ? info.targetLang : "en",
       entries: []

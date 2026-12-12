@@ -89,12 +89,6 @@ def detect_script_language(text: str) -> str:
     return ""
 
 
-def has_cjk_or_hangul(text: str) -> bool:
-    """Return True if text contains any Japanese Kana, CJK Han, or Korean Hangul characters."""
-    han, kana, hangul, _ = _count_scripts(text)
-    return (han + kana + hangul) > 0
-
-
 def strip_invisible_unicode(text: str) -> str:
     """Remove zero-width/BOM format chars (ZWSP/ZWNJ/ZWJ/WJ/FEFF) invisible to .strip()."""
     return _INVISIBLE_UNICODE_RE.sub("", text or "")

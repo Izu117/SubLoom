@@ -167,7 +167,7 @@ def recommend_profile(gpu: GpuInfo | None = None) -> HardwareProfile:
     if not info.available:
         return HARDWARE_PROFILES["gtx-low"]
 
-    is_rtx = "RTX" in info.name.upper() or info.sm >= 80
+    is_rtx = "RTX" in info.name.upper() or info.supports_bf16
     vram_gb = info.vram_mb / 1024.0
 
     if is_rtx and not info.is_gtx_pascal_or_turing:
@@ -221,7 +221,7 @@ def resolve_runtime_flags(profile: HardwareProfile, gpu: GpuInfo | None = None) 
         }
 
     # RTX 20xx (sm_75): supports fp16 Tensor Cores, but NOT native bf16 or modern flash-attn
-    if info.sm < 80:
+    if not info.supports_bf16:
         return {
             "device": "cuda",
             "torch_dtype": "float16",

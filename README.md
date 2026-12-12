@@ -47,7 +47,8 @@
 - **Two Modes in One Repo**
   1. **Real-Time Browser Overlay (`Extension/` + `SubLoomTray.exe`):** Chrome & Edge MV3 extension capturing tab audio (`tabCapture`) + fast-path HTML5 `<track>` / YouTube CC capture (`< 0.3s`). Features adaptive dual-threshold VAD endpointing, 0-VRAM speaker-change tagging (`[S1]`/`[S2]`), live italic drafts while speaking (`< 0.8s`), auto-anchored & draggable `<video>` overlay (fullscreen-safe Top-Layer Popover), and 1-click **Export `.srt`** (target-only or bilingual).
   2. **Offline Video & Subtitle Pipeline (`Translate-Sub.bat`):** Generates clean `.srt` (and optional `.bilingual.srt` via `--bilingual` / `-Bilingual`) files from videos (`.mp4`, `.mkv`, `.mov`, `.avi`, `.ts`, `.webm`) or translates existing `.srt`, `.vtt`, `.ass`, `.ssa` files with contextual batching, automatic term consistency, and strict 1-to-1 timestamp preservation.
-- **Privacy-First & Transparent Backends:** Runs strictly on loopback (`127.0.0.1:8766`) with zero telemetry. Choosing **Local GPU LLM** guarantees zero outbound transcript calls. If local models are unavailable, SubLoom halts capture cleanly instead of falling back online silently. **Lite Mode** (Free Google Translate) and remote `--llm-url` endpoints always display an explicit online notice.
+- **Local-first translation.** The server listens on loopback (`127.0.0.1:8766`). Local translation keeps transcripts on your device. By default, `auto` reports translation as unavailable if the local backend fails or is missing. You can explicitly allow an online fallback with `--allow-online-translation` when local assets are missing.
+- **Opt-in online translation.** Choosing Lite Mode or the `google` translator sends transcript text to Google. Setting a remote `--llm-url` sends transcript text to the configured provider when that translator is used. The extension shows an online notice for these backends.
 - **GTX & RTX Hardware Profiles (Auto-Detect + Manual Override):**
   - Automatically avoids `bfloat16` / `--flash-attn` crashes on GTX 10xx (`sm_61`) & GTX 16xx (`sm_75`).
   - Automatically installs PyTorch `cu128` for Blackwell RTX 50xx (`sm_120`, including 8–12 GB models like RTX 5060/5070), `cu124` for GTX 10xx–RTX 40xx, and CPU fallback when no NVIDIA GPU is detected.
@@ -82,7 +83,9 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 | **Offline ASR + Forced Aligner** *(60s JA audio)* | `Qwen3-ASR-1.7B` (`bf16`) + `Aligner-0.6B` | — | — | **9.81 s** (**6.1× real-time**) | **+4.80 GiB** peak (`4,917 MiB`) |
 | **Offline ASR (CTranslate2 `int8`)** *(60s JA audio)* | `faster-whisper-large-v3` (`int8`) | — | — | **12.25 s** (**4.9× real-time**) | **+3.58 GiB** peak (`3,666 MiB`) |
 
-<sub>*VRAM Delta is measured via 150 ms `nvidia-smi` polling above an idle Windows desktop baseline (`2.55 GiB`). Live mode keeps both `Qwen3-ASR-0.6B` and `HY-MT1.5-7B` resident simultaneously (`+6.80 GiB`), fitting comfortably on 8–12 GB RTX cards as well. Offline timings include Silero VAD + cold model loading. Have a GTX 10xx/16xx or RTX 20xx/30xx/40xx card? Share your numbers via the [Hardware Report template](.github/ISSUE_TEMPLATE/hardware_report.yml).*</sub>
+<sub>*VRAM Delta is measured via 150 ms `nvidia-smi` polling above the RTX 5070 Ti's idle Windows desktop baseline (`2.55 GiB`). Offline timings include Silero VAD and cold model loading.*</sub>
+
+**8–12 GB RTX estimates.** On an 8 GB card, live tab audio may need partial CPU offload. A 12 GB card should have more headroom, depending on driver and desktop VRAM usage. The measured timings and VRAM deltas above all come from the 16 GB RTX 5070 Ti. Share measurements from other cards via the [Hardware Report template](.github/ISSUE_TEMPLATE/hardware_report.yml).
 
 ### How SubLoom Compares
 
@@ -105,9 +108,9 @@ Measured directly on **Windows 11** with an **NVIDIA GeForce RTX 5070 Ti (16 GB 
 <img src="docs/install-guide.jpg" alt="SubLoom 3-Step Zero-Friction Windows Setup" width="100%" />
 </div>
 
-### 1. Install SubLoom v1.3.0
+### 1. Install SubLoom v1.3.1
 
-Download and extract **`SubLoom-v1.3.0-Windows.zip`** from [GitHub Releases](https://github.com/Izu117/SubLoom/releases/latest), then double-click **`Install.bat`** (or clone the repo and run `Install.bat` directly). Setup provisions Python 3.11 locally with portable `uv`. Choose the recommended profile or select **Lite** for CPU Whisper int8 and Free Google Translate.
+Download and extract **`SubLoom-v1.3.1-Windows.zip`** from [GitHub Releases](https://github.com/Izu117/SubLoom/releases/latest), then double-click **`Install.bat`** (or clone the repo and run `Install.bat` directly). Setup provisions Python 3.11 locally with portable `uv`. Choose the recommended profile or select **Lite** for CPU Whisper int8 and Free Google Translate.
 
 After setup, double-click **`SubLoomTray.exe`** to run the live server in the background without a console window. Double-click its notification-area icon to open the Web Console at `http://127.0.0.1:8766`. Right-click to switch translators, restart the server, inspect the log, or quit.
 
@@ -244,16 +247,18 @@ SubLoom/
 
 ## Verification & Testing
 
+Run the `pytest` and `node` commands from a source checkout. The runtime ZIP includes the environment check.
+
 ```powershell
 # Run Python unit test suite
-Engine\venv\Scripts\python.exe -m pytest tests/ -v
+Engine\venv\Scripts\python.exe -m pytest tests/ -v -p no:cacheprovider --basetemp="$env:TEMP/subloom-pytest"
 
 # Run Extension JS unit tests (requires Node.js)
 node tests/test_worklet.mjs
 node tests/test_extension_export.mjs
 
 # Verify local environment and active hardware profile (add --live-only if installed with -LiveOnly)
-Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check
+Engine\venv\Scripts\python.exe -X utf8 -m Engine.config --check --redact
 ```
 
 ---

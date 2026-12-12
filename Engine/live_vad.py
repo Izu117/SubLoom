@@ -124,10 +124,6 @@ class _SpeakerTracker:
         self._utterance_samples: int = 0
         self._candidate_vecs: list[np.ndarray] = []
 
-    @property
-    def active_speaker_id(self) -> str:
-        return self._active_id
-
     def reset_session(self) -> None:
         self._bank.clear()
         self._active_id = "S1"

@@ -15,7 +15,7 @@
         <div class="brand-copy">
           <div class="brand-title-row">
             <h1>SubLoom</h1>
-            <span class="badge-local">100% LOCAL</span>
+            <span id="privacyBadge" class="chip" aria-live="polite" title="Default translation route for this console">CHECKING PRIVACY</span>
           </div>
           <p class="brand-sub">GPU Telemetry, Live Sessions &amp; Offline Translation Console</p>
         </div>
@@ -150,7 +150,7 @@
               <input id="qtInput" type="text" placeholder="e.g. 雨の夜でも、東京の灯りは決して消えない。" maxlength="500" />
             </label>
             <div class="quick-actions">
-              <button type="submit" id="qtSubmitBtn" class="btn btn-secondary">Test Translation</button>
+              <button type="submit" id="qtSubmitBtn" class="btn btn-secondary" disabled>Test Translation</button>
               <span id="qtLatency" class="tabular muted-note"></span>
             </div>
             <div id="qtOutput" class="qt-output" hidden></div>

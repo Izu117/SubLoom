@@ -106,6 +106,8 @@ class LiveTranslator:
         glossary_path: Path | None = None,
         history_size: int = 5,
     ) -> None:
+        if translator_backend == "external":
+            translator_backend = "openai"
         if translator_backend not in VALID_TRANSLATOR_BACKENDS:
             raise ValueError(f"Unsupported translator backend: {translator_backend}")
         self.client = client
@@ -136,10 +138,11 @@ class LiveTranslator:
         translator_backend: str | None = None,
     ) -> None:
         with self._lock:
+            if translator_backend == "external":
+                translator_backend = "openai"
             if translator_backend is not None and translator_backend not in VALID_TRANSLATOR_BACKENDS:
                 raise ValueError(f"Unsupported translator backend: {translator_backend}")
-            prev_tgt = self.target_lang
-            prev_backend = self.translator_backend
+            previous_route = (self.source_lang, self.target_lang, self.translator_backend)
             if translator_backend is not None:
                 self.translator_backend = translator_backend
             if source_lang is not None or target_lang is not None or mode is not None:
@@ -148,7 +151,7 @@ class LiveTranslator:
                 self.source_lang, self.target_lang = normalize_routing(
                     source_lang=eff_src, target_lang=eff_tgt, mode=mode
                 )
-            if self.target_lang != prev_tgt or self.translator_backend != prev_backend:
+            if (self.source_lang, self.target_lang, self.translator_backend) != previous_route:
                 self._gen += 1
                 self.history.clear()
             if pronouns is not None:
@@ -164,6 +167,11 @@ class LiveTranslator:
         with self._lock:
             self._gen += 1
             self.history.clear()
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._gen
 
     def clean_source(self, text: str, lang: str | None = None) -> str:
         raw = clean_qwen_artifacts(re.sub(r"\s+", " ", text or "").strip())
@@ -183,9 +191,15 @@ class LiveTranslator:
         target_lang_override: str | None = None,
         pronouns_override: str | None = None,
         expected_backend: str | None = None,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             backend = self.translator_backend
+            if expected_backend == "external":
+                expected_backend = "openai"
+            if expected_generation is not None and self._gen != expected_generation:
+                return {"src": "", "text": "", "lang": self.source_lang,
+                        "target_lang": self.target_lang, "llm_ms": 0}
             if backend == "google" and self.google_client is None:
                 self.google_client = GoogleFreeTranslator()
             google_client = self.google_client

@@ -209,12 +209,26 @@ def register_cuda_dlls() -> None:
         os.environ["PATH"] = os.pathsep.join(added + path_parts)
 
 
+def detect_installed_llama_backends(server: Path) -> set[str]:
+    if not server.is_file():
+        return set()
+    # GPU distributions also carry CPU DLLs. Check their GPU DLLs first.
+    backends = {
+        backend for backend in ("cuda", "vulkan")
+        if server.with_name(f"ggml-{backend}.dll").is_file()
+    }
+    if not backends and any(server.parent.glob("ggml-cpu*.dll")):
+        backends.add("cpu")
+    return backends
+
+
 def run_checks(
     profile_override: str | None = None,
     *,
     live_only: bool = False,
     skip_models: bool = False,
     no_llm: bool = False,
+    redact: bool = False,
 ) -> int:
     """Verify GPU profile, ffmpeg, llama-server, Python deps, and matched ASR/LLM models."""
     configure_env()
@@ -226,7 +240,8 @@ def run_checks(
     expected_llama_backend = str(flags.get("llama_backend", profile.llama_backend))
     failures: list[str] = []
 
-    print(f"Python: {sys.version.split()[0]} ({sys.executable})")
+    python_path = " [path redacted]" if redact else f" ({sys.executable})"
+    print(f"Python: {sys.version.split()[0]}{python_path}")
     print(f"GPU: {gpu.name} | VRAM: {gpu.vram_gib:.2f} GiB | sm_{gpu.compute_major}{gpu.compute_minor}")
     print(f"Active profile: {profile.id} ({profile.label})")
     print(
@@ -248,40 +263,50 @@ def run_checks(
             __import__(pkg)
             print(f"Package OK: {pkg}")
         except Exception as exc:
-            failures.append(f"Missing/broken package {pkg}: {exc}")
+            detail = type(exc).__name__ if redact else str(exc)
+            failures.append(f"Missing/broken package {pkg}: {detail}")
 
     if not FFMPEG.is_file():
-        failures.append(f"ffmpeg missing: {FFMPEG}")
+        failures.append("ffmpeg missing" if redact else f"ffmpeg missing: {FFMPEG}")
     else:
         proc = subprocess.run([str(FFMPEG), "-version"], capture_output=True, text=True)
         if proc.returncode != 0:
             failures.append(f"ffmpeg exited {proc.returncode}")
         else:
-            print(f"FFmpeg OK: {proc.stdout.splitlines()[0] if proc.stdout else 'ok'}")
+            detail = f": {proc.stdout.splitlines()[0]}" if proc.stdout and not redact else ""
+            print(f"FFmpeg OK{detail}")
 
     if no_llm:
         print("Local LLM check omitted (--no-llm).")
         llm_to_check = []
     elif not LLAMA_SERVER.is_file():
-        failures.append(f"llama-server.exe missing: {LLAMA_SERVER}")
+        failures.append("llama-server.exe missing" if redact else f"llama-server.exe missing: {LLAMA_SERVER}")
     else:
         proc = subprocess.run([str(LLAMA_SERVER), "--version"], cwd=LLAMA_SERVER.parent, capture_output=True, text=True)
         if proc.returncode != 0:
             failures.append(f"llama-server --version failed (exit {proc.returncode})")
         else:
-            ver_line = (proc.stdout or proc.stderr).strip().splitlines()[-1]
-            installed_backend = load_local_config().get("llama_backend")
-            if installed_backend and installed_backend != expected_llama_backend:
+            recorded = load_local_config().get("llama_backend")
+            installed_backends = detect_installed_llama_backends(LLAMA_SERVER)
+            if recorded and (
+                recorded not in (expected_llama_backend, "vulkan", "cpu")
+                or (installed_backends and recorded not in installed_backends)
+            ):
                 failures.append(
-                    f"llama-server backend mismatch: installed={installed_backend}, expected={expected_llama_backend}. Re-run setup.ps1."
+                    "llama-server backend mismatch with config.local.json. Re-run setup.ps1."
                 )
             else:
-                print(f"llama-server OK: {ver_line}")
+                if recorded and recorded != expected_llama_backend:
+                    print(f"WARNING: llama-server backend fallback to {recorded} (profile prefers {expected_llama_backend}).")
+                version_lines = (proc.stdout or proc.stderr or "").strip().splitlines()
+                detail = f": {version_lines[-1]}" if version_lines and not redact else ""
+                print(f"llama-server OK{detail}")
 
     if not skip_models:
         for asr_id in asr_to_check:
             if has_asr_model(asr_id):
-                print(f"ASR OK: {asr_id} ({ASR_MODEL_SPECS[asr_id]['dir']})")
+                detail = "" if redact else f" ({ASR_MODEL_SPECS[asr_id]['dir']})"
+                print(f"ASR OK: {asr_id}{detail}")
             else:
                 failures.append(f"ASR model missing for profile '{profile.id}': {asr_id}")
 
@@ -294,7 +319,8 @@ def run_checks(
         for llm_id in llm_to_check:
             if has_llm_model(llm_id):
                 p = resolve_llm_path(llm_id)
-                print(f"LLM OK: {llm_id} ({p.name}, {p.stat().st_size / 1e9:.2f} GB)")
+                name = "" if redact else f"{p.name}, "
+                print(f"LLM OK: {llm_id} ({name}{p.stat().st_size / 1e9:.2f} GB)")
             else:
                 failures.append(f"LLM GGUF missing for profile '{profile.id}': {llm_id}")
 
@@ -315,6 +341,7 @@ def main() -> int:
     parser.add_argument("--live-only", action="store_true", help="Verify only live ASR/LLM assets.")
     parser.add_argument("--skip-models", action="store_true", help="Skip model file verification.")
     parser.add_argument("--no-llm", action="store_true", help="Skip llama-server and GGUF verification.")
+    parser.add_argument("--redact", action="store_true", help="Omit paths and raw command/import details from --check output.")
     parser.add_argument("--print-profile-json", action="store_true", help="Print resolved GPU + profile JSON.")
     args = parser.parse_args()
 
@@ -325,12 +352,19 @@ def main() -> int:
         print(json.dumps({"gpu": gpu.__dict__, "profile": prof.to_dict(), "runtime_flags": flags}, indent=2))
         return 0
     if args.check:
-        return run_checks(
-            args.profile if args.profile != "auto" else None,
-            live_only=args.live_only,
-            skip_models=args.skip_models,
-            no_llm=args.no_llm,
-        )
+        try:
+            return run_checks(
+                args.profile if args.profile != "auto" else None,
+                live_only=args.live_only,
+                skip_models=args.skip_models,
+                no_llm=args.no_llm,
+                redact=args.redact,
+            )
+        except OSError as exc:
+            if not args.redact:
+                raise
+            print(f"Environment check stopped: {type(exc).__name__} [details redacted]")
+            return 1
     parser.print_help()
     return 0
 
